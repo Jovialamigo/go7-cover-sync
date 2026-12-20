@@ -1,0 +1,17 @@
+.DS_Store
+*.apk
+*.idsig
+*.keystore
+*.p12
+*.jks
+*.pem
+*.key
+.env*
+*.log
+*.class
+*.dex
+*.sdr/
+go7-cover.test.used
+/GO7-CoverSync/
+/build/
+/local.properties
