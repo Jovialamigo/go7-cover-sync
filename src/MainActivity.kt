@@ -26,6 +26,7 @@ class MainActivity : Activity() {
     private lateinit var detail: TextView
     private lateinit var permit: Switch
     private lateinit var demand: Switch
+    private lateinit var pull: Switch
     private lateinit var test: Button
     private var testing = false
     private var observed = false
@@ -64,7 +65,7 @@ class MainActivity : Activity() {
         }
         scroll.addView(stack)
         setContentView(scroll)
-        line("BOOX GO 7   /   KOREADER                            0.5", 12, 0, true)
+        line("BOOX GO 7   /   KOREADER                            0.6", 12, 0, true)
         line("GO7 Cover Sync", 28, 9, true)
         status = line("", 16, 6)
         rule()
@@ -93,8 +94,20 @@ class MainActivity : Activity() {
             }
         }
         add(demand, 0)
-        line("Ручная синхронизация временно включает Wi-Fi. Если сеть уже включена, она останется включённой.", 15, 3)
-        line("При засыпании синхронизация работает только с подключённой сетью. Вне книги сетью управляет BOOX. В настройках сна выберите «Отключить».", 14, 8)
+        line("Для синхронизации можно временно включать Wi-Fi.", 14, 0)
+        pull = Switch(this).apply {
+            text = "Автозагрузка при открытии"
+            setTextColor(Color.BLACK)
+            textSize = 17f
+            minHeight = dp(48)
+            isChecked = pref.getBoolean("auto_pull", false)
+            setOnCheckedChangeListener { _, checked ->
+                pref.edit().putBoolean("auto_pull", checked).commit()
+            }
+        }
+        add(pull, 6)
+        line("При открытии EPUB и пробуждении перейти к более позднему месту с другого устройства. Ошибки не прерывают чтение.", 14, 0)
+        line("Отправка при засыпании работает независимо, если Wi-Fi подключён. В настройках сна выберите «Отключить».", 14, 8)
         rule()
         line("Проверка Wi-Fi", 18, 16, true)
         detail = line("", 15, 5)
@@ -127,6 +140,7 @@ class MainActivity : Activity() {
         val paired = WifiProvider.paired(this)
         permit.isEnabled = paired && !testing && wifi != null
         demand.isEnabled = permit.isEnabled && permit.isChecked
+        pull.isEnabled = demand.isEnabled
         val state = wifi?.wifiState
         val on = state == WifiManager.WIFI_STATE_ENABLED
         val off = state == WifiManager.WIFI_STATE_DISABLED

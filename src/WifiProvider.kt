@@ -30,7 +30,7 @@ class WifiProvider : ContentProvider() {
         // "expire" is internal to the non-exported alarm receiver.
         val known = when (method) {
             "sleeping", "ready", "off", "restore", "enter", "leave", "delay",
-            "demand", "borrow", "finish", "enable", "disable", "toggle" -> true
+            "auto_pull", "changing", "temporary", "demand", "borrow", "finish", "enable", "disable", "toggle" -> true
             else -> false
         }
         require(known && arg == null && extras == null) { "Invalid command" }
@@ -96,6 +96,12 @@ class WifiProvider : ContentProvider() {
                 return ok
             }
             when (command) {
+                "auto_pull" -> return port.allowed() && port.awake() && pref.getBoolean("auto_pull", false)
+                "changing" -> return port.allowed() && when (wifi.wifiState) {
+                    WifiManager.WIFI_STATE_ENABLING, WifiManager.WIFI_STATE_DISABLING -> true
+                    else -> false
+                }
+                "temporary" -> return port.temporary()
                 "demand" -> return port.allowed() && demand
                 "finish" -> return finish()
                 "borrow", "enable", "disable", "toggle" -> {

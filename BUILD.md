@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 0.5
+# Build and test GO7 Cover Sync 0.6
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -31,11 +31,15 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
 
-## Device checks for 0.5
+## Device checks for 0.6
 
-USB ADB tests on BOOX Go 7 covered the three actions through the KOReader dispatcher, a real CrossPoint pull, a conflicting push blocked before upload and an exact match with Wi-Fi already on. The real pull took 2.89 seconds from the request to enable Wi-Fi until Android confirmed that the controller was off. Sleep with Wi-Fi connected still restored the network on wake.
+All 70 Lua scenarios passed, including 27 automatic pull scenarios. The JVM policy and timer tests passed. A clean rebuild matched the DEX, manifest and resources in the signed APK. The release uses the same signing certificate as 0.5.
 
-A temporary Lua fixture supplied HTTP 200 and 202 responses for forward progress. It also simulated a missing connection signal and an interrupted request. Android switched the radio off on timeout, on sleep while waiting, and after the 60-second fallback when the fixture omitted cleanup. The tests did not make a new server write, change gesture bindings, measure battery life or exercise a physical cover or reboot.
+USB ADB tests on BOOX Go 7 covered opening an EPUB, waking with Wi-Fi off, retaining an existing connection and disabling automatic pulls while keeping manual and sleep sync available. Real CrossPoint reads matched the saved text position. After a timeout, the final build retried the read once and completed the open-book check in about 13 seconds. Android confirmed the temporary connection was switched off.
+
+An intermediate synchronous sleep check caused an Android application-not-responding error during focus loss. The final patch runs sleep network requests in a subprocess. The reader stayed alive through a delayed check, a retry, Wi-Fi shutdown and wake.
+
+An isolated test client supplied a forward position and simulated a successful upload. The reader also rejected an older position and cancelled a delayed response on a page turn. The tests made no new server writes. Physical cover events, reboot behavior, deep sleep and battery life were outside this test run.
 
 ## Source map
 
@@ -43,6 +47,6 @@ A temporary Lua fixture supplied HTTP 200 and 202 responses for forward progress
 - [WifiProvider.kt](src/WifiProvider.kt) checks the caller and dispatches operations. [RadioPolicy.kt](src/RadioPolicy.kt) tracks whether the helper should restore Wi-Fi.
 - [DemandPolicy.kt](src/DemandPolicy.kt) handles manual switches and records whether the current connection is temporary.
 - [SleepTimer.kt](src/SleepTimer.kt) handles the temporary ONYX override and the one-shot alarm. The companion targets SDK 28 for Wi-Fi control on the tested device.
-- [MainActivity.kt](src/MainActivity.kt) provides opt-in, the Wi-Fi on demand switch, a four-second Wi-Fi test and the last sleep result. [AndroidManifest.xml](src/AndroidManifest.xml) lists permissions and components.
+- [MainActivity.kt](src/MainActivity.kt) provides separate controls for automatic pulls and Wi-Fi on demand, a four-second Wi-Fi test and the last sleep result. [AndroidManifest.xml](src/AndroidManifest.xml) lists permissions and components.
 
 The Lua patch carries the [AGPL-3.0-or-later](LICENSES/AGPL-3.0-or-later.txt) identifier. No separate license has been specified for the Android sources.

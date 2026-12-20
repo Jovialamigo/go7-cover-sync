@@ -76,7 +76,7 @@ function raw:reset_middlewares() assert(self==raw) end
 function raw:enable(name) assert(self==raw and name=="GinClient") end
 function raw:get_progress(payload)
     assert(self==raw and payload=="id" and net.block_timeout==6 and net.total_timeout==9)
-    if mode=="read timeout" then error("timeout") end
+    if mode=="read timeout" or (mode=="temporary timeout" and events=="start get ") then error("timeout") end
     return 200
 end
 function raw:update_progress(payload)
@@ -89,7 +89,9 @@ function client:get_progress(u,k,id,cb)
     self.client:reset_middlewares()
     self.client:enable("GinClient")
     note("get")
-    assert(self.client:get_progress(id)==200)
+    local ok, response = pcall(self.client.get_progress, self.client, id)
+    if not ok and (mode=="temporary timeout" or mode=="read timeout") then return cb(false,nil) end
+    assert(ok and response==200)
     if mode=="wake GET" then awake=true end
     cb(mode~="GET failed",{document=mode=="wrong" and "other" or id,progress=tostring(server),percentage=server/100,timestamp=2,device_id="mock"})
 end
@@ -106,6 +108,26 @@ io.open=function(path)
     if path=="mock/go7-cover.test" and test and not used or path=="mock/go7-cover.test.used" and used then return {close=function() end} end
 end
 os.rename=function() used=true return true end
+-- Execute the worker against a fake pipe. Network reads are the same mocked
+-- KOSync requests as the sleep tests. Pump a tick at a time to interleave input.
+local data, worker, collected, ui = nil, false, false, package.loaded["ui/uimanager"]
+package.loaded.json = {
+    encode=function(t) data=t return "payload" end,
+    decode=function(bytes) assert(bytes=="payload") return data end,
+}
+package.loaded["ffi/util"] = {
+    runInSubProcess=function(f)
+        if mode=="fork error" then return false end
+        worker=true
+        collected=false
+        f(91,2)
+        return 91,1
+    end,
+    writeToFD=function(fd,s) assert(fd==2) worker=s end,
+    readAllFromFD=function(fd) assert(fd==1) collected=true return worker end,
+    isSubProcessDone=function() return mode~="hang" or worker=="cancelled" end,
+    terminateSubProcess=function() worker="cancelled" end,
+}
 local function run(m,localPage,remote,expected,testing)
     events,mode,current,server,test,used="",m,10,10,testing,false
     active,scheduled=false,false
@@ -160,7 +182,7 @@ run("test match",10,10,"get get put off on get delay ",true)
 run("test moved",12,10,"get delay delay ",true)
 run("test remote moved",10,12,"get get delay delay ",true)
 run("test same page other offset",10,10.1,"get get delay delay ",true)
-run("read timeout",15,10,"get delay ")
+run("read timeout",15,10,"get get delay ")
 run("write timeout",15,10,"get put delay ")
 
 local function demand(m, exp)
@@ -218,3 +240,100 @@ demand("conflict","start get finish ")
 demand("advance","start get put finish ")
 demand("write timeout","start get put finish ")
 demand("no helper","")
+
+local function automatic(m, target, expected, trace, opening)
+    events,mode,current,server,test,used="",m,10,target,false,false
+    active,scheduled,awake,owned,radio=false,false,true,false,m=="wifi on" or m=="existing only"
+    tasks,temporary,actions={},false,{}
+    local originalRadio=radio
+    local stamp=m=="stale" and 3 or 0
+    G_reader_settings={
+        readSetting=function() return {id=stamp} end,
+        saveSetting=function(_,_,v) stamp=v.id end,
+    }
+    local count,alerts=0,0
+    ui.show=function() alerts=alerts+1 end
+    ui.scheduleIn=function(_,_,f) table.insert(tasks,f) end
+    local jcall=j.callObjectMethod
+    local enabled=m~="opt out"
+    function j:callObjectMethod(obj,name,sig,...)
+        local _,op=...
+        if op=="auto_pull" then return {ok=enabled} end
+        if op=="changing" then
+            count=count+1
+            return {ok=m=="transition" and count<=3}
+        end
+        if op=="demand" then return {ok=m~="existing only" and m~="demand off"} end
+        if op=="temporary" then return {ok=temporary} end
+        return jcall(self,obj,name,sig,...)
+    end
+    local p={path="mock",onReaderReady=function() end,settings={username="m",userkey="m",
+        custom_server="https://sync.crosspointreader.com"},ui={document=d,rolling={current_page=10,xpointer="10"}},
+        device_id=m=="own" and "mock" or "reader",getDocumentDigest=function() return "id" end,
+        getLastProgress=function() return tostring(current) end,getLastPercent=function() return current/100 end,
+        getProgress=function() error("automatic pull must be silent") end,
+        updateProgress=function() error("unexpected push") end,
+        syncToProgress=function(self,xp)
+            current=m=="rollback" and xp~="10" and 1 or tonumber(xp)
+            self.ui.rolling.xpointer=tostring(current)
+            self.ui.rolling.current_page=math.floor(current)
+            self:onPageUpdate(math.floor(current))
+        end}
+    if opening=="wake" or opening=="resume" then enabled=false end
+    register(p)
+    p:onReaderReady()
+    if opening=="wake" or opening=="resume" then
+        awake=opening=="resume"
+        p:onSuspend()
+        enabled=true
+        awake=true
+        p:onResume()
+    end
+    if m=="race" or m=="toggle off" or m=="close" or m=="round trip" or m=="switch book" then
+        table.remove(tasks,1)()
+        if m=="race" then current=11 p.ui.rolling.current_page=11
+        elseif m=="round trip" then p:onPageUpdate(11) p:onPageUpdate(10)
+        elseif m=="toggle off" then enabled=false
+        elseif m=="switch book" then p.ui.document={}
+        else p:onCloseDocument() end
+    end
+    local ticks=0
+    while #tasks>0 do
+        ticks=ticks+1 assert(ticks<160)
+        table.remove(tasks,1)()
+    end
+    j.callObjectMethod=jcall
+    assert(alerts==0 and not temporary and radio==originalRadio, m.." network or UI")
+    assert(current==expected and events==trace, m.." page "..current.." trace "..events)
+    if m=="transition" then assert(count>=4) end
+    if m=="hang" then assert(collected) end
+    print("ok auto",m)
+end
+local temporaryGet="start get finish "
+automatic("opt out",12,10,"")
+automatic("open",12,12,temporaryGet)
+automatic("wake",12,12,temporaryGet,"wake")
+automatic("resume",12,10,"","resume")
+automatic("within",10.2,10.2,temporaryGet)
+automatic("equal",10,10,temporaryGet)
+automatic("earlier",9,10,temporaryGet)
+automatic("own",12,10,temporaryGet)
+automatic("stale",12,10,temporaryGet)
+automatic("wrong",12,10,temporaryGet)
+automatic("rollback",12,10,temporaryGet)
+automatic("transition",12,12,temporaryGet)
+automatic("offline",12,10,"start finish ")
+automatic("GET failed",12,10,temporaryGet)
+automatic("read timeout",12,10,"start get get finish ")
+automatic("temporary timeout",12,12,"start get get finish ")
+automatic("fork error",12,10,"start finish ")
+automatic("hang",12,10,temporaryGet)
+automatic("denied",12,10,"")
+automatic("wifi on",12,12,"get ")
+automatic("existing only",12,12,"get ")
+automatic("demand off",12,10,"")
+automatic("race",12,11,temporaryGet)
+automatic("round trip",12,10,temporaryGet)
+automatic("toggle off",12,10,temporaryGet)
+automatic("close",12,10,temporaryGet)
+automatic("switch book",12,10,temporaryGet)
