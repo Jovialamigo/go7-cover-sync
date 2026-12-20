@@ -25,6 +25,7 @@ class MainActivity : Activity() {
     private lateinit var history: TextView
     private lateinit var detail: TextView
     private lateinit var permit: Switch
+    private lateinit var demand: Switch
     private lateinit var test: Button
     private var testing = false
     private var observed = false
@@ -63,7 +64,7 @@ class MainActivity : Activity() {
         }
         scroll.addView(stack)
         setContentView(scroll)
-        line("BOOX GO 7   /   KOREADER                            0.4", 12, 0, true)
+        line("BOOX GO 7   /   KOREADER                            0.5", 12, 0, true)
         line("GO7 Cover Sync", 28, 9, true)
         status = line("", 16, 6)
         rule()
@@ -75,11 +76,25 @@ class MainActivity : Activity() {
             isChecked = pref.getBoolean("enabled", false)
             setOnCheckedChangeListener { _, checked ->
                 pref.edit().putBoolean("enabled", checked).commit()
-                if (!checked) WifiProvider.execute(applicationContext,"leave", 0)
+                if (!checked) WifiProvider.execute(applicationContext, "leave", 0)
+                refresh()
             }
         }
         add(permit, 6)
-        line("В книге Wi-Fi выключается после сверки с CrossPoint, при ошибке — через 15 секунд. При раннем пробуждении таймер отменяется. Вне книги сетью управляет BOOX. В настройках сна выберите «Отключить».", 15, 4)
+        demand = Switch(this).apply {
+            text = "Wi-Fi по требованию"
+            setTextColor(Color.BLACK)
+            textSize = 17f
+            minHeight = dp(48)
+            isChecked = pref.getBoolean("demand", true)
+            setOnCheckedChangeListener { _, checked ->
+                pref.edit().putBoolean("demand", checked).commit()
+                if (!checked) WifiProvider.execute(applicationContext, "finish", 0)
+            }
+        }
+        add(demand, 0)
+        line("Ручная синхронизация временно включает Wi-Fi. Если сеть уже включена, она останется включённой.", 15, 3)
+        line("При засыпании синхронизация работает только с подключённой сетью. Вне книги сетью управляет BOOX. В настройках сна выберите «Отключить».", 14, 8)
         rule()
         line("Проверка Wi-Fi", 18, 16, true)
         detail = line("", 15, 5)
@@ -111,6 +126,7 @@ class MainActivity : Activity() {
     private fun refresh() {
         val paired = WifiProvider.paired(this)
         permit.isEnabled = paired && !testing && wifi != null
+        demand.isEnabled = permit.isEnabled && permit.isChecked
         val state = wifi?.wifiState
         val on = state == WifiManager.WIFI_STATE_ENABLED
         val off = state == WifiManager.WIFI_STATE_DISABLED

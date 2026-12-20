@@ -29,7 +29,8 @@ class WifiProvider : ContentProvider() {
         }
         // "expire" is internal to the non-exported alarm receiver.
         val known = when (method) {
-            "sleeping", "ready", "off", "restore", "enter", "leave", "delay" -> true
+            "sleeping", "ready", "off", "restore", "enter", "leave", "delay",
+            "demand", "borrow", "finish", "enable", "disable", "toggle" -> true
             else -> false
         }
         require(known && arg == null && extras == null) { "Invalid command" }
@@ -68,38 +69,62 @@ class WifiProvider : ContentProvider() {
             val power = ctx.getSystemService(PowerManager::class.java) ?: return false
             val boot = Settings.Global.getInt(ctx.contentResolver, Settings.Global.BOOT_COUNT, -1)
             if (boot < 0) return false
-            val port = object : RadioPolicy.Port {
+            val port = object : DemandPolicy.Port {
                 override fun allowed() = pref.getBoolean("enabled", false)
                 override fun awake() = power.isInteractive
                 override fun on() = wifi.wifiState == WifiManager.WIFI_STATE_ENABLED
+                override fun disabled() = wifi.wifiState == WifiManager.WIFI_STATE_DISABLED
+                override fun temporary() = pref.getBoolean("temporary", false) &&
+                    pref.getInt("dueBoot", -1) == boot
+                override fun arm() = SleepTimer.schedule(ctx, pref, boot, temporary = true)
+                override fun clear() = SleepTimer.cancel(ctx, pref)
                 override fun owned() = pref.getInt("boot", -1) == boot
                 override fun remember(value: Boolean) = pref.edit().putInt("boot", if (value) boot else -1).commit()
                 @Suppress("DEPRECATION")
                 override fun request(on: Boolean) = try {
                     wifi.setWifiEnabled(on)
-                } catch (e: SecurityException) {
+                } catch (e: RuntimeException) {
                     false
                 }
             }
 
+            val demand = pref.getBoolean("demand", true)
+            fun finish(): Boolean {
+                val temporary = port.temporary()
+                val ok = DemandPolicy.finish(port)
+                Log.i(SleepTimer.TAG, "finish temporary=$temporary ok=$ok")
+                return ok
+            }
             when (command) {
+                "demand" -> return port.allowed() && demand
+                "finish" -> return finish()
+                "borrow", "enable", "disable", "toggle" -> {
+                    if (command == "borrow" && !demand) return false
+                    val ok = DemandPolicy.start(port, command)
+                    Log.i(SleepTimer.TAG, "$command temporary=${port.temporary()} ok=$ok")
+                    return ok
+                }
                 "leave", "enter" -> {
                     val enter = command == "enter"
                     if (enter && (!port.awake() || !port.allowed())) return false
+                    if (port.temporary() && !finish()) return false
                     SleepTimer.cancel(ctx, pref)
                     return SleepTimer.book(ctx, enter)
                 }
-                "delay" -> return RadioPolicy.run(port, "sleeping") && !port.owned() &&
+                "delay" -> return !port.temporary() && RadioPolicy.run(port, "sleeping") && !port.owned() &&
                     SleepTimer.schedule(ctx, pref, boot)
             }
+            // A sleep operation must never acquire a manual connection for wake-up.
             val expired = command == "expire"
+            if (!expired && port.temporary() && command != "ready") return false
             if (expired) {
                 val current = RadioPolicy.current(
                     deadline, pref.getLong("due", 0), pref.getInt("dueBoot", -1),
                     boot, SystemClock.elapsedRealtime()
                 )
                 if (!current) return false
-                pref.edit().remove("due").remove("dueBoot").commit()
+                if (port.temporary()) return finish()
+                pref.edit().remove("due").remove("dueBoot").remove("temporary").commit()
                 if (port.owned() || !RadioPolicy.run(port, "sleeping")) return false
             }
             val op = if (expired) "off" else command

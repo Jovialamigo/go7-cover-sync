@@ -10,7 +10,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 
-/** One private deadline per failed sync. No service or polling. */
+/** One private deadline for sleep or an abandoned manual request. No service or polling. */
 class SleepTimer : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == ACTION) {
@@ -24,6 +24,7 @@ class SleepTimer : BroadcastReceiver() {
         private const val ONYX = "onyx.action.pm.set.lowwork.wifi.timeout"
         private const val DEADLINE = "deadline"
         private const val DELAY_MS = 15_000L
+        private const val MANUAL_MS = 60_000L
 
         // This broadcast changes only the runtime policy. The persisted default stays -1.
         fun book(ctx: Context, active: Boolean): Boolean {
@@ -49,7 +50,7 @@ class SleepTimer : BroadcastReceiver() {
 
         fun cancel(ctx: Context, pref: SharedPreferences) {
             if (!pref.contains("due")) return
-            pref.edit().remove("due").remove("dueBoot").commit()
+            pref.edit().remove("due").remove("dueBoot").remove("temporary").commit()
             alarm(ctx, 0, PendingIntent.FLAG_NO_CREATE)?.let {
                 ctx.getSystemService(AlarmManager::class.java)?.cancel(it)
                 it.cancel()
@@ -57,15 +58,17 @@ class SleepTimer : BroadcastReceiver() {
             Log.i(TAG, "deadline cancelled")
         }
 
-        fun schedule(ctx: Context, pref: SharedPreferences, boot: Int): Boolean {
+        fun schedule(ctx: Context, pref: SharedPreferences, boot: Int, temporary: Boolean = false): Boolean {
             cancel(ctx, pref)
-            val deadline = SystemClock.elapsedRealtime() + DELAY_MS
-            if (!pref.edit().putLong("due", deadline).putInt("dueBoot", boot).commit()) return false
+            val delay = if (temporary) MANUAL_MS else DELAY_MS
+            val deadline = SystemClock.elapsedRealtime() + delay
+            if (!pref.edit().putLong("due", deadline).putInt("dueBoot", boot)
+                    .putBoolean("temporary", temporary).commit()) return false
             return try {
                 val manager = checkNotNull(ctx.getSystemService(AlarmManager::class.java))
                 val pending = checkNotNull(alarm(ctx, deadline, PendingIntent.FLAG_CANCEL_CURRENT))
                 manager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, deadline, pending)
-                Log.i(TAG, "deadline armed 15000 ms")
+                Log.i(TAG, "deadline armed $delay ms")
                 true
             } catch (e: RuntimeException) {
                 cancel(ctx, pref)

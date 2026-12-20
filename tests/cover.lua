@@ -5,6 +5,10 @@ package.loaded.device={model="Go7"}
 package.loaded.socket={gettime=function() return 100 end}
 package.loaded.datastorage={getPatchesDir=function() return "mock" end}
 package.loaded["ui/uimanager"]={nextTick=function(_,f) f() end,scheduleIn=function(_,_,f) f() end}
+local tasks,temporary,actions
+package.loaded.dispatcher={registerAction=function(_,key,a) actions[key]=a.event end}
+package.loaded["ui/widget/infomessage"]={new=function(_,t) return t end}
+package.loaded["ui/uimanager"].show=function() end
 local function note(s) events=events..s.." " end
 local j={env={[0]={NewStringUTF=function(_,s) return s end,ExceptionCheck=function() return 0 end}}}
 function j:callObjectMethod(obj,method,sig,...)
@@ -14,6 +18,22 @@ function j:callObjectMethod(obj,method,sig,...)
     assert(obj=="resolver" and method=="call" and name=="local.go7.sleepwifi" and not arg and not extras)
     if mode=="no helper" then return nil end
     local ready=mode~="disabled"
+    if op=="demand" then return {ok=mode~="legacy"} end
+    if op=="borrow" then
+        if mode=="denied" then return {ok=false} end
+        temporary=not radio
+        if temporary then note("start") radio=true end
+        return {ok=true}
+    end
+    if op=="finish" then
+        if temporary then note("finish") radio=false temporary=false end
+        return {ok=true}
+    end
+    if op=="enable" or op=="disable" or op=="toggle" then
+        radio=op=="enable" or (op=="toggle" and not radio)
+        note(op)
+        return {ok=true}
+    end
     if op=="enter" then active=awake and ready; return {ok=active} end
     if op=="leave" then active=false; scheduled=false; return {ok=true} end
     if op=="delay" and not awake and ready and radio then
@@ -142,3 +162,59 @@ run("test remote moved",10,12,"get get delay delay ",true)
 run("test same page other offset",10,10.1,"get get delay delay ",true)
 run("read timeout",15,10,"get delay ")
 run("write timeout",15,10,"get put delay ")
+
+local function demand(m, exp)
+    events,mode,current,server,test,used="",m,10,10,false,false
+    active,scheduled,awake,owned,radio=false,false,true,false,m=="connected"
+    tasks,temporary,actions={},false,{}
+    local ui=package.loaded["ui/uimanager"]
+    ui.scheduleIn=function(_,_,f) table.insert(tasks,f) end
+    local p={path="mock",onReaderReady=function() end,settings={username="m",userkey="m",
+        custom_server="https://sync.crosspointreader.com"},ui={document=d,rolling={current_page=10}},
+        device_id="mock",getDocumentDigest=function() return "id" end,
+        getLastProgress=function() return tostring(current) end,getLastPercent=function() return current/100 end,
+        _epub_pull_guard=m~="no guard",getProgress=function(_,ensure,interactive)
+            if m=="legacy" then assert(ensure) note("original") return end
+            assert(not ensure and interactive)
+            note("pull")
+            if m=="error" then error("network") end
+        end,updateProgress=function() error("unguarded push") end}
+    register(p)
+    p:onReaderReady()
+    if m=="gestures" then
+        for _,id in ipairs({"on","toggle","off"}) do p["on"..actions["go7_wifi_"..id]](p) end
+    elseif m=="no helper" or m=="advance" or m=="conflict" or m=="equal" or m=="write timeout" then
+        if m~="equal" then current=11 p.ui.rolling.current_page=11 end
+        if m=="conflict" then server=12 end
+        p:updateProgress(true,true)
+    else
+        local getInfo=package.loaded.android.getNetworkInfo
+        package.loaded.android.getNetworkInfo=function() return 0,1 end
+        p:getProgress(true,true)
+        if m=="repeat" then p:getProgress(true,true) p:onGoSevenWifiToggle() end
+        if m=="cancel" then p:onCloseDocument() end
+        if m=="sleep" then awake=false p:onSuspend() awake=true p:onResume() end
+        if m=="moved" then current=11 p.ui.rolling.current_page=11 end
+        package.loaded.android.getNetworkInfo=getInfo
+    end
+    while #tasks>0 do table.remove(tasks,1)() end
+    assert(not temporary and radio==(m=="connected") and events==exp,m..": "..events)
+    print("ok demand",m)
+end
+demand("gestures","enable toggle disable ")
+demand("connected","pull ")
+demand("temporary","start pull finish ")
+demand("denied","")
+demand("legacy","original ")
+demand("no guard","")
+demand("offline","start finish ")
+demand("repeat","start pull finish ")
+demand("cancel","start finish ")
+demand("sleep","start finish ")
+demand("moved","start finish ")
+demand("error","start pull finish ")
+demand("equal","start get finish ")
+demand("conflict","start get finish ")
+demand("advance","start get put finish ")
+demand("write timeout","start get put finish ")
+demand("no helper","")

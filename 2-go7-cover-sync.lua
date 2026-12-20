@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- GO7 Cover Sync 0.3 (experimental). KOReader Android / EPUB / CrossPoint.
--- Requires local.go7.sleepwifi 0.3 and native Wi-Fi off on sleep. Keep KOReader auto-sync off.
+-- GO7 Cover Sync 0.5 (experimental). KOReader Android / EPUB / CrossPoint.
+-- Requires local.go7.sleepwifi 0.5 and native Wi-Fi off on sleep. Keep KOReader auto-sync off.
 local ok, android = pcall(require, "android")
 if not ok or android.app.activity.sdkVersion < 29 then return end
 local UI = require("ui/uimanager")
@@ -78,9 +78,9 @@ local function wifi(operation)
         end)
         if e[0].ExceptionCheck(e) ~= 0 then
             e[0].ExceptionClear(e)
-            return false
+            return nil
         end
-        return success and result == true
+        if success then return result == true end
     end)
 end
 
@@ -157,12 +157,141 @@ local function push(p,pos)
     return stamp
 end
 
+local function notice(text)
+    UI:show(require("ui/widget/infomessage"):new{ text=text, timeout=1.6 })
+end
+
+-- Actions belong to the reader. No global interception of Android network settings.
+local function addActions(p, busy)
+    local dispatcher = require("dispatcher")
+    local function action(id, event, op, title)
+        dispatcher:registerAction("go7_wifi_"..id, {
+            category="none", event=event, title=title, reader=true,
+        })
+        p["on"..event] = function()
+            if busy() then return notice("Идёт синхронизация.") end
+            local ok = wifi(op)
+            log("gesture", op, ok)
+            if not ok then
+                notice("Wi-Fi недоступен. Проверьте GO7 Cover Sync.")
+                return
+            end
+            UI:scheduleIn(0.7, function()
+                if not sleeping() and not busy() then
+                    notice(wifi("ready") and "Wi-Fi включён" or "Wi-Fi выключен")
+                end
+            end)
+        end
+    end
+    action("on", "GoSevenWifiOn", "enable", "Включить Wi-Fi")
+    action("off", "GoSevenWifiOff", "disable", "Выключить Wi-Fi")
+    action("toggle", "GoSevenWifiToggle", "toggle", "Переключить Wi-Fi")
+end
+
+-- Installed at ReaderReady, after the EPUB guard has wrapped getProgress.
+-- Only this KOReader's synchronous (non-Turbo) KOSync path is eligible.
+local function manual(p, getAnchor, setAnchor)
+    local job
+    local get, update = p.getProgress, p.updateProgress
+    local function finish(reason)
+        if not job then return false end
+        job = nil
+        local ok = wifi("finish")
+        log("manual end", reason, ok)
+        if not ok and not sleeping() then notice("Проверьте отключение Wi-Fi.") end
+        return true
+    end
+    addActions(p, function() return job ~= nil end)
+
+    local function guardedPush(pos)
+        local remote = read(p, pos)
+        if not remote then return "Не удалось сверить прогресс. Отправки не было." end
+        if sleeping() or not connected() or not same(pos, snapshot(p)) then
+            return "Отправка отменена."
+        end
+        if same(remote, pos) then
+            setAnchor(pos)
+            log("manual already synced")
+            return "Позиции совпадают."
+        end
+        if not same(remote, getAnchor()) or pos.doc:compareXPointers(remote.xp, pos.xp) ~= 1 then
+            log("manual conflict")
+            return "Позиции расходятся. Прогресс на сервере сохранён."
+        end
+        if not wifi("demand") or not wifi("ready") then return "Отправка отменена." end
+        if not push(p, pos) then return "Нет подтверждения. Сверьте прогресс перед повтором." end
+        setAnchor(pos)
+        return "Прогресс отправлен."
+    end
+
+    local function start(kind)
+        if job then return notice("Идёт синхронизация.") end
+        local pos = snapshot(p)
+        if not pos or sleeping() then return notice("Не удалось проверить позицию EPUB.") end
+        if kind == "pull" and not p._epub_pull_guard then
+            return notice("Для загрузки нужен патч защиты позиции EPUB.")
+        end
+        if not wifi("borrow") then return notice("Не удалось запросить Wi-Fi.") end
+        local ticket = {tries=0}
+        job = ticket
+        log("manual begin", kind, pos.page)
+        local function poll()
+            if job ~= ticket then return end
+            local ok, reason, message = pcall(function()
+                if sleeping() or p.ui.document ~= pos.doc or not wifi("demand") then return "cancel" end
+                if not connected() or not wifi("ready") then
+                    if ticket.tries >= 60 then return "timeout", "Нет подключения к Wi-Fi." end
+                    ticket.tries = ticket.tries + 1
+                    UI:scheduleIn(0.25, poll)
+                    return "waiting"
+                end
+                if not same(pos, snapshot(p)) then return "moved", "Позиция изменилась. Синхронизация отменена." end
+                log("manual online", kind)
+                if kind == "pull" then
+                    -- Existing guard validates and applies the response; false skips the Wi-Fi dialog.
+                    get(p, false, true)
+                    return "pull"
+                end
+                return "push", guardedPush(pos)
+            end)
+            if ok and reason == "waiting" then return end
+            if not ok then reason, message = "error", "Ошибка синхронизации." end
+            finish(reason)
+            if message and not sleeping() then notice(message) end
+        end
+        poll()
+    end
+    local function eligible(self, interactive)
+        local d = self.ui.document
+        return interactive and not self.settings.auto_sync and not UI.looper
+            and d and d.file:lower():match("%.epub$") and self.ui.rolling
+            and (self.settings.custom_server or ""):gsub("/$", "") == host
+    end
+    function p:getProgress(ensure, interactive)
+        if eligible(self, interactive) and wifi("demand") then return start("pull") end
+        return get(self, ensure, interactive)
+    end
+    function p:updateProgress(ensure, interactive, on_suspend)
+        if not on_suspend and eligible(self, interactive) then
+            local enabled = wifi("demand")
+            if enabled == nil then return notice("GO7 Cover Sync недоступен. Отправка отменена.") end
+            if enabled then return start("push") end
+        end
+        return update(self, ensure, interactive, on_suspend)
+    end
+    return finish
+end
+
 local function attach(p)
     if p.settings.auto_sync or UI.looper or p.onSuspend or p.onResume then return end
     if exists(dir.."2-go7-sleep-sync.lua") then return log("old sleep patch present") end
     local test=exists(testfile) or exists(testfile..".used")
     local anchor,armed,verify,suspended,pending
     local active,closed=false,false
+    local cancel
+    if not test and p.getProgress and p.updateProgress then
+        cancel = manual(p, function() return anchor end, function(pos) anchor = pos end)
+    end
     local function enter()
         if closed or not anchor or p.settings.auto_sync or sleeping() then return end
         active=wifi("enter")
@@ -175,6 +304,7 @@ local function attach(p)
     local oldClose=p.onCloseDocument
     p.onCloseDocument=function(self,...)
         closed=true
+        if cancel then cancel('close') end
         safe(leave)()
         if oldClose then return oldClose(self,...) end
     end
@@ -196,7 +326,7 @@ local function attach(p)
         if not anchor then return log("ineligible") end
         enter()
         if not wifi("ready") then log("helper disabled, missing or Wi-Fi off") end
-        log(test and "test" or "ready",anchor.page,"v0.3")
+        log(test and "test" or "ready",anchor.page,"v0.5")
         if not test or not exists(testfile) or exists(testfile..".used") then return end
         if not connected() or not wifi("ready") then return log("test unavailable") end
         local r=read(p,anchor)
@@ -250,12 +380,14 @@ local function attach(p)
     end
     p.onSuspend=safe(function()
         if closed or suspended then return end
+        local interrupted = cancel and cancel("suspend")
         if p.settings.auto_sync or not sleeping() then
             leave()
             return log("skip awake or disabled")
         end
         if not active then return end
         suspended=true
+        if interrupted then return end
         local success=pcall(sync)
         if not success then log("sync error") end
         -- Time starts only after the attempt finishes. No second upload.
