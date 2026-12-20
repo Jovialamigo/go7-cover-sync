@@ -1,0 +1,6 @@
+-keep public class local.go7.sleepwifi.MainActivity { public <init>(); }
+-keep public class local.go7.sleepwifi.WifiProvider { public <init>(); }
+-keep public class local.go7.sleepwifi.SleepTimer { public <init>(); }
+-dontwarn java.lang.invoke.StringConcatFactory
+-dontwarn org.jetbrains.annotations.**
+-dontwarn java.lang.invoke.LambdaMetafactory

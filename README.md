@@ -1,5 +1,7 @@
 # GO7 Cover Sync
 
+**Source version 0.4.** The Android companion now uses Kotlin and R8. The Lua patch stays at 0.3. See [BUILD.md](BUILD.md) to build the companion. The downloads below are the earlier 0.3 release.
+
 [Инструкция на русском](README.ru.md) · [Release v0.3](https://github.com/Jovialamigo/go7-cover-sync/releases/tag/v0.3) · [Build and test](BUILD.md)
 
 Close the cover of a **BOOX Go 7** with an EPUB open in KOReader. The Lua patch checks the position on CrossPoint, pushes safe forward progress and asks a small Android companion to turn off Wi-Fi. Opening the cover restores Wi-Fi if the companion turned it off. Pulling progress from another reader remains manual.
