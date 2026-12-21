@@ -66,7 +66,7 @@ class MainActivity : Activity() {
         }
         scroll.addView(stack)
         setContentView(scroll)
-        line("BOOX GO 7   /   KOREADER                            0.9", 12, 0, true)
+        line("BOOX GO 7   /   KOREADER                            1.0", 12, 0, true)
         line("GO7 Cover Sync", 28, 9, true)
         status = line("", 16, 6)
         rule()

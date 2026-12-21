@@ -1,19 +1,19 @@
-# GO7 Cover Sync 0.9
+# GO7 Cover Sync 1.0
 
 [Инструкция на русском](README.ru.md) · [Build and test](BUILD.md)
 
-[APK 0.9](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v0.9/GO7-CoverSync.apk) · [Lua 0.9](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v0.9/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v0.9/SHA256SUMS)
+[APK 1.0](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.0/GO7-CoverSync.apk) · [Lua 1.0](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.0/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.0/SHA256SUMS)
 
-**Compatibility with APK 0.8.** If the 0.8 companion is installed, fully quit KOReader, replace only `2-go7-cover-sync.lua` and reopen the book. Upgrading from 0.7 or earlier requires both files.
+**Upgrading from 0.8 or 0.9.** Fully quit KOReader, replace only `2-go7-cover-sync.lua` and reopen the book. The 1.0 companion retains the behavior of 0.9. Upgrading from 0.7 or earlier requires both files.
 
 ## Compare progress
 
 With an EPUB open, choose **Gesture manager → gesture → Reader → Сравнить прогресс**. Assign it directly or add it to a quick menu alongside push and pull. The patch leaves existing bindings intact.
 
-Comparison reads CrossPoint and displays both locations using the BOOX page layout. It differentiates locations on the same page. An exact match offers only Close.
+The server position comes first, followed by the local BOOX position. Each includes the chapter if available, the page in the BOOX layout and the completion percentage. The remote section shows the source device and local time of the server update. Bold marks the position further into the book. The dialog flags distinct locations on the same page. An exact match offers only Close.
 
-- **BOOX → заменить на сервере** explicitly replaces the server position, including a rewind. An empty record offers an initial upload.
-- **CrossPoint → открыть на BOOX** opens the server location even when earlier or from this BOOX.
+- **↓ Применить удалённый прогресс** opens the remote location on BOOX, even when earlier or from this BOOX.
+- **↑ Отправить локальный прогресс** replaces the server position with the local position, including a rewind. For an empty record this creates the first entry.
 - **Отмена** cancels without changing either location.
 
 The patch rechecks the EPUB and both positions after selection and reads back an explicit upload. A concurrent change can still occur between the final read and write. Avoid simultaneous pushes and compare again after any unconfirmed upload. The ordinary sleep path retains its existing conflict checks.
@@ -57,7 +57,7 @@ Choose **Pull progress** or **Push progress** in KOReader. The patch waits about
 
 On-demand pushes check the same starting position as sleep sync. An exact match skips the upload. A conflict or a backward move blocks it. This path sends progress only and bypasses the retry queue, metadata, statistics and annotations. Switching off Wi-Fi on demand restores KOReader’s usual manual commands without this extra push check.
 
-In an open book, go to **Gesture manager → choose a gesture → Reader**. Assign **Включить Wi-Fi** (on), **Выключить Wi-Fi** (off) or **Переключить Wi-Fi** (toggle). These actions change Wi-Fi for the whole device. Existing bindings stay intact. For temporary access just use a sync action by itself.
+In an open book, go to **Gesture manager → choose a gesture → Device**. Choose **Wifi включить (plugin)** (on), **Wifi выключить (plugin)** (off) or **Wifi переключить (plugin)** (toggle). These actions affect Wi-Fi on the entire device. Existing bindings and quick menu order stay intact. **Сравнить прогресс** remains under **Reader**. For temporary access just use a sync action by itself.
 
 ## First sleep check
 

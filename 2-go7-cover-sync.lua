@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- GO7 Cover Sync 0.9 (experimental). KOReader Android / EPUB / CrossPoint.
--- Requires local.go7.sleepwifi 0.8 and native Wi-Fi off on sleep. Keep KOReader auto-sync off.
+-- GO7 Cover Sync 1.0 (experimental). KOReader Android / EPUB / CrossPoint.
+-- Requires local.go7.sleepwifi 0.8+ and native Wi-Fi off on sleep. Keep KOReader auto-sync off.
 local ok, android = pcall(require, "android")
 if not ok or android.app.activity.sdkVersion < 29 then return end
 local UI = require("ui/uimanager")
@@ -192,7 +192,7 @@ local function addActions(p, busy)
     local dispatcher = require("dispatcher")
     local function action(id, event, op, title)
         dispatcher:registerAction("go7_wifi_"..id, {
-            category="none", event=event, title=title, reader=true,
+            category="none", event=event, title=title, device=true,
         })
         p["on"..event] = function()
             if busy() then return notice("Идёт синхронизация.") end
@@ -209,9 +209,9 @@ local function addActions(p, busy)
             end)
         end
     end
-    action("on", "GoSevenWifiOn", "enable", "Включить Wi-Fi")
-    action("off", "GoSevenWifiOff", "disable", "Выключить Wi-Fi")
-    action("toggle", "GoSevenWifiToggle", "toggle", "Переключить Wi-Fi")
+    action("on", "GoSevenWifiOn", "enable", "Wifi включить (plugin)")
+    action("off", "GoSevenWifiOff", "disable", "Wifi выключить (plugin)")
+    action("toggle", "GoSevenWifiToggle", "toggle", "Wifi переключить (plugin)")
 end
 
 -- Keep network I/O off KOReader's UI thread. The child never touches JNI, CRE
@@ -236,7 +236,9 @@ local function worker(p, id, upload, comparison)
             if type(b.progress) ~= "string" or #b.progress > 4096 then return end
             local pct, stamp = tonumber(b.percentage), tonumber(b.timestamp)
             if not pct or not (pct >= 0 and pct <= 1) or not stamp or stamp <= 0 then return end
-            result = json.encode{xp=b.progress, pct=pct, stamp=stamp, own=b.device_id == p.device_id}
+            local device = comparison and type(b.device) == "string" and #b.device <= 128 and b.device or nil
+            result = json.encode{xp=b.progress, pct=pct, stamp=stamp, own=b.device_id == p.device_id,
+                device=device}
         end)
         if reader.go7_timeout then return "retry" end
         return result
@@ -323,43 +325,91 @@ local function applyAuto(p, pos, r, getAnchor, setAnchor)
     return "advanced"
 end
 
+-- TOC and server labels are display-only. Keep each label on a single line.
+local function cleanLabel(value)
+    if type(value) ~= "string" then return end
+    return value:gsub("[%c%s]+", " "):match("^%s*(%S.-)%s*$")
+end
+
+local function chapter(toc, pos)
+    if not toc or not toc.getTocTitleByPage then return end
+    -- A page may contain several headings. Prefer the actual text position.
+    local ok, title = pcall(toc.getTocTitleByPage, toc, pos.xp)
+    if ok and cleanLabel(title) then return cleanLabel(title) end
+    ok, title = pcall(toc.getTocTitleByPage, toc, pos.page)
+    if ok then return cleanLabel(title) end
+end
+
+local function updatedAt(stamp)
+    local day = os.date("%Y-%m-%d", stamp) == os.date("%Y-%m-%d")
+        and "Сегодня" or os.date("%d.%m.%Y", stamp)
+    return day .. ", " .. os.date("%H:%M", stamp)
+end
+
 -- Only the explicit choice path may replace newer progress in either direction.
-local function comparisonDialog(pos, remote, choose, dismiss)
-    local function line(name, r)
-        return string.format("%s    %d / %d    ·    %.2f%%", name, r.page,
-            pos.doc:getPageCount(), r.pct*100):gsub("%.", ",")
-    end
+local function comparisonDialog(p, pos, remote, choose, dismiss)
+    local Font = require("ui/font")
+    local Size = require("ui/size")
+    local Text = require("ui/widget/textwidget")
+    local Span = require("ui/widget/verticalspan")
+    local Line = require("ui/widget/linewidget")
     local equal = same(pos, remote)
-    local summary, headline = {}, "Какую позицию использовать?"
-    if equal then
-        headline = "Позиции совпадают"
-    elseif remote.empty then
-        headline = "На сервере ещё нет позиции"
-    elseif remote.page == pos.page then
-        local order = pos.doc:compareXPointers(pos.xp, remote.xp)
-        headline = order == 1 and "На этой странице CrossPoint дальше"
-            or order == -1 and "На этой странице BOOX дальше"
-            or "На одной странице разные места"
-    end
-    summary[1] = headline
-    summary[2] = line("BOOX", pos)
-    summary[3] = remote.empty and "CrossPoint    —" or line("CrossPoint", remote)
-    if remote.stamp then
-        summary[4] = "На сервере с "..os.date("%d.%m.%Y, %H:%M", remote.stamp)
-    end
+    local title = equal and "Позиции совпадают" or remote.empty and "Нет прогресса на сервере"
+        or "Прогресс найден!"
     local buttons = {}
     local function button(text, side)
-        buttons[#buttons+1] = {{text=text, callback=function() choose(side) end}}
+        buttons[#buttons+1] = {{
+            text=text, align=side and "left" or "center", font_bold=side ~= nil,
+            callback=function() choose(side) end,
+        }}
     end
     if not equal then
-        button(remote.empty and "Отправить с BOOX" or "BOOX → заменить на сервере", "local")
-        if not remote.empty then button("CrossPoint → открыть на BOOX", "server") end
+        if not remote.empty then button("↓  Применить удалённый прогресс", "server") end
+        button("↑  Отправить локальный прогресс", "local")
     end
     button(equal and "Закрыть" or "Отмена")
-    return require("ui/widget/buttondialog"):new{
-        title=table.concat(summary, "\n"), title_align="center", width_factor=0.93,
+    local dialog = require("ui/widget/buttondialog"):new{
+        title=title, title_align="left", use_info_style=false, title_face=Font:getFace("tfont"),
+        title_padding=Size.padding.large, width_factor=0.93,
         buttons=buttons, tap_close_callback=dismiss,
     }
+    local width = dialog:getAddedWidgetAvailableWidth()
+    local body = require("ui/widget/verticalgroup"):new{align="left", not_focusable=true}
+    local function line(text, size, bold)
+        body[#body+1] = Text:new{
+            text=text, face=Font:getFace("cfont", size), bold=bold or false, max_width=width,
+        }
+    end
+    local function divider()
+        body[#body+1] = Span:new{width=Size.padding.default}
+        body[#body+1] = Line:new{dimen={w=width,h=Size.line.thin}}
+        body[#body+1] = Span:new{width=Size.padding.large}
+    end
+    local order
+    if not remote.empty and not equal then
+        order = pos.doc:compareXPointers(pos.xp, remote.xp)
+    end
+    local function section(label, r, ahead)
+        divider()
+        line(label .. (ahead and "  ·  дальше" or ""), 22, true)
+        local name = chapter(p.ui.toc, r)
+        if name then line(name, 20) end
+        local pct = string.format("%.2f%%", r.pct*100):gsub("%.", ",")
+        line(string.format("Страница %d из %d  ·  %s", r.page, pos.doc:getPageCount(), pct), 21, ahead)
+    end
+    if not remote.empty then
+        section("Удалённый прогресс", remote, order == 1)
+        local source = cleanLabel(remote.device)
+        if remote.own and (not source or source:lower():gsub(" ", "") == "go7") then source="BOOX Go 7" end
+        line((source or "Источник не указан").."  ·  "..updatedAt(remote.stamp), 18)
+    end
+    section("Локальный прогресс", pos, order == -1)
+    line("BOOX Go 7", 18)
+    if not equal and remote.page == pos.page then
+        line("На этой странице выбраны разные места", 18)
+    end
+    dialog:addWidget(body)
+    return dialog
 end
 
 local function compareResult(t, r, choice, showChoice, p, getAnchor, setAnchor)
@@ -390,7 +440,7 @@ local function compareResult(t, r, choice, showChoice, p, getAnchor, setAnchor)
     if not choice then return showChoice(r) end
     local old = choice.remote
     if not (old.empty and r.empty) and not (same(old, r) and old.stamp == r.stamp
-        and old.pct == r.pct and old.own == r.own) then
+        and old.pct == r.pct and old.own == r.own and old.device == r.device) then
         return "conflict", "Позиция на сервере изменилась. Сравните заново."
     end
     if choice.side == "server" and not r.empty then
@@ -498,7 +548,7 @@ local function transfers(p, getAnchor, setAnchor)
                 finish(side or "dismiss")
                 if side then start("compare", nil, {side=side,pos=pos,remote=remote,count=count}) end
             end
-            ticket.dialog = comparisonDialog(pos, remote, selectSide, function()
+            ticket.dialog = comparisonDialog(p, pos, remote, selectSide, function()
                 if job == ticket then ticket.dialog=nil; finish("dismiss") end
             end)
             UI:show(ticket.dialog)
@@ -709,7 +759,7 @@ local function attach(p)
         if not anchor then return log("ineligible") end
         enter()
         if not wifi("ready") then log("helper disabled, missing or Wi-Fi off") end
-        log(test and "test" or "ready",anchor.page,"v0.9")
+        log(test and "test" or "ready",anchor.page,"v1.0")
         if active and autoStart then autoStart("open") end
         if not test or not exists(testfile) or exists(testfile..".used") then return end
         if not connected() or not wifi("ready") then return log("test unavailable") end

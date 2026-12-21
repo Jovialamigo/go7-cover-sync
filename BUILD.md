@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 0.9
+# Build and test GO7 Cover Sync 1.0
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -30,6 +30,16 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 ```
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
+
+## Release 1.0
+
+Android version code 10 and the version label identify the signed 1.0 companion. Its behavior and permissions are unchanged from 0.9. The BOOX tests below used Lua 1.0 and the installed 0.9 companion.
+
+The three Wi-Fi gesture actions are grouped under Device and carry a `(plugin)` suffix. The comparison action remains under Reader. Check that the existing quick menu still toggles Wi-Fi and that the gesture settings file remains unchanged.
+
+The comparison dialog uses native KOReader widgets. Keep the remote action above the local one. Check chapter labels with a chapter boundary inside a page, a missing TOC and a long title. Check server attribution with both this device and another reader. The device label is for display only. Do not infer identity from it.
+
+On BOOX Go 7, comparison from Wi-Fi off showed the chapter, device, timestamp, both page positions and percentages. Cancellation left both positions unchanged. Applying the remote position restored the earlier page. Two explicit uploads advanced the server one page and restored its original XPointer. Both were confirmed by readback. The Wi-Fi adapter returned to disabled, and the next sleep check skipped a duplicate upload. Use a test book or explicit permission for live writes.
 
 ## Lua 0.9 with Android companion 0.9
 
