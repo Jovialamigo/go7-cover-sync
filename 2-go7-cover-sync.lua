@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- GO7 Cover Sync 0.6 (experimental). KOReader Android / EPUB / CrossPoint.
--- Requires local.go7.sleepwifi 0.6 and native Wi-Fi off on sleep. Keep KOReader auto-sync off.
+-- GO7 Cover Sync 0.7 (experimental). KOReader Android / EPUB / CrossPoint.
+-- Requires local.go7.sleepwifi 0.7 and native Wi-Fi off on sleep. Keep KOReader auto-sync off.
 local ok, android = pcall(require, "android")
 if not ok or android.app.activity.sdkVersion < 29 then return end
 local UI = require("ui/uimanager")
@@ -301,7 +301,7 @@ local function transfers(p, getAnchor, setAnchor)
         if ticket.acquired and ticket.demand then ok = wifi("finish") end
         log(ticket.auto and "auto end" or "manual end", reason, ok)
         if not ticket.auto and not ok and not sleeping() then notice("Проверьте отключение Wi-Fi.") end
-        return not ticket.auto or temporary
+        return not ticket.auto, temporary
     end
     addActions(p, function() return job ~= nil end)
 
@@ -487,6 +487,10 @@ local function attach(p)
         local current = sleepJob
         sleepJob = nil
         if current and current.dispose then pcall(current.dispose) end
+        if current and current.borrowed then
+            -- A temporary sleep connection must never be restored on wake.
+            log("sleep temporary finish", wifi("sleep_finish"))
+        end
     end
     local oldClose=p.onCloseDocument
     p.onCloseDocument=function(self,...)
@@ -514,7 +518,7 @@ local function attach(p)
         if not anchor then return log("ineligible") end
         enter()
         if not wifi("ready") then log("helper disabled, missing or Wi-Fi off") end
-        log(test and "test" or "ready",anchor.page,"v0.6")
+        log(test and "test" or "ready",anchor.page,"v0.7")
         if active and autoStart then autoStart("open") end
         if not test or not exists(testfile) or exists(testfile..".used") then return end
         if not connected() or not wifi("ready") then return log("test unavailable") end
@@ -540,28 +544,59 @@ local function attach(p)
     -- A synchronous request during APP_CMD_PAUSE can make Android kill the
     -- reader while it waits for FocusEvent. Keep network I/O in a child.
     local function endSleep(reason)
+        local borrowed = sleepJob and sleepJob.borrowed
         stopSleep()
         if reason then log(reason) end
-        if not pending and sleeping() then log("delay 15s", wifi("delay")) end
+        if not borrowed and not pending and sleeping() then log("delay 15s", wifi("delay")) end
     end
-    local function sync()
+    local function sync(releasing)
         local pos=snapshot(p)
         if not pos or not anchor or anchor.id~=pos.id or anchor.doc~=pos.doc then return endSleep() end
         log("Suspend",pos.page)
-        if not connected() then return endSleep("offline") end
         if test then
+            if not connected() then return endSleep("offline") end
             if not armed or socket.gettime()>armed or not same(anchor,pos) or exists(testfile..".used")
                 or not os.rename(testfile,testfile..".used") then return endSleep("test not armed") end
             armed=nil
         elseif pos.xp~=anchor.xp and pos.doc:compareXPointers(anchor.xp,pos.xp)~=1 then
             return endSleep("skip backward")
         end
-        local task = {ticks=0}
+        local task = {ticks=0, waits=0, deadline=socket.gettime()+15}
         sleepJob = task
+        local function complete()
+            if not task.borrowed then turnOff() end
+            return endSleep()
+        end
         local function step()
             if not suspended or closed or not sleeping() then return endSleep("skip changed") end
+            if not task.online then
+                if task.waits >= 60 or socket.gettime() >= task.deadline then
+                    return endSleep("sleep connect timeout")
+                end
+                task.waits=task.waits+1
+                if not task.borrowed then
+                    -- If an automatic pull just released a temporary connection,
+                    -- never treat the still-disconnecting radio as user-owned.
+                    if releasing and (connected() or wifi("changing")) then return 0.25 end
+                    if not connected() then
+                        if test or not same(pos,snapshot(p)) or not wifi("sleep_borrow") then
+                            return endSleep("offline")
+                        end
+                        task.borrowed=true
+                        log("sleep temporary start")
+                        return 0.25
+                    end
+                end
+                if task.borrowed and not connected() then
+                    if task.waits % 4 == 0 and not wifi("sleep_active") then return endSleep("sleep cancelled") end
+                    return 0.25
+                end
+                task.online=true
+            end
             if not task.result then
-                if not connected() or not wifi("sleeping") or not same(pos,snapshot(p)) then
+                -- Recheck the lease before each GET/PUT, not on every worker tick.
+                local check = task.borrowed and "sleep_active" or "sleeping"
+                if not connected() or not wifi(check) or not same(pos,snapshot(p)) then
                     return endSleep("helper or position changed")
                 end
                 task.result, task.dispose = worker(p, pos.id, task.write and pos or nil)
@@ -580,8 +615,7 @@ local function attach(p)
                 if not r or not r.ack then return endSleep("unconfirmed") end
                 anchor=pos
                 if test then verify=r.ack else watermark(pos.id,r.ack) end
-                turnOff()
-                return endSleep()
+                return complete()
             end
             if timeout and not task.retried then
                 task.retried=true
@@ -595,8 +629,7 @@ local function attach(p)
             if not test and same(pos,r) then
                 anchor=pos
                 log("already synced")
-                turnOff()
-                return endSleep()
+                return complete()
             end
             if not same(anchor,r) or (test and (not same(pos,r)
                 or math.abs(pos.pct-r.pct)>=0.01)) then return endSleep("skip conflict") end
@@ -615,7 +648,8 @@ local function attach(p)
     end
     p.onSuspend=safe(function()
         if closed or suspended then return end
-        local interrupted = cancel and cancel("suspend")
+        local interrupted, releasing
+        if cancel then interrupted, releasing = cancel("suspend") end
         if p.settings.auto_sync or not sleeping() then
             leave()
             return log("skip awake or disabled")
@@ -623,7 +657,7 @@ local function attach(p)
         if not active then return end
         suspended=true
         if interrupted then return end
-        if not pcall(sync) then endSleep("sync error") end
+        if not pcall(sync,releasing) then endSleep("sync error") end
     end)
     p.onResume=safe(function()
         if closed then return end

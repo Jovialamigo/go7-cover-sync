@@ -27,6 +27,7 @@ class MainActivity : Activity() {
     private lateinit var permit: Switch
     private lateinit var demand: Switch
     private lateinit var pull: Switch
+    private lateinit var sleepWifi: Switch
     private lateinit var test: Button
     private var testing = false
     private var observed = false
@@ -65,7 +66,7 @@ class MainActivity : Activity() {
         }
         scroll.addView(stack)
         setContentView(scroll)
-        line("BOOX GO 7   /   KOREADER                            0.6", 12, 0, true)
+        line("BOOX GO 7   /   KOREADER                            0.7", 12, 0, true)
         line("GO7 Cover Sync", 28, 9, true)
         status = line("", 16, 6)
         rule()
@@ -94,7 +95,7 @@ class MainActivity : Activity() {
             }
         }
         add(demand, 0)
-        line("Для синхронизации можно временно включать Wi-Fi.", 14, 0)
+        line("Временно включать Wi-Fi для ручной синхронизации и автозагрузки.", 14, 0)
         pull = Switch(this).apply {
             text = "Автозагрузка при открытии"
             setTextColor(Color.BLACK)
@@ -107,7 +108,20 @@ class MainActivity : Activity() {
         }
         add(pull, 6)
         line("При открытии EPUB и пробуждении перейти к более позднему месту с другого устройства. Ошибки не прерывают чтение.", 14, 0)
-        line("Отправка при засыпании работает независимо, если Wi-Fi подключён. В настройках сна выберите «Отключить».", 14, 8)
+        sleepWifi = Switch(this).apply {
+            text = "Wi-Fi при засыпании"
+            setTextColor(Color.BLACK)
+            textSize = 17f
+            minHeight = dp(48)
+            isChecked = pref.getBoolean("sleep_wifi", false)
+            setOnCheckedChangeListener { _, checked ->
+                pref.edit().putBoolean("sleep_wifi", checked).commit()
+                if (!checked) WifiProvider.execute(applicationContext, "sleep_finish", 0)
+            }
+        }
+        add(sleepWifi, 6)
+        line("Если Wi-Fi выключен, подключиться при закрытии обложки, сверить и отправить прогресс, затем выключить Wi-Fi. Работает и при засыпании по кнопке или таймеру.", 14, 0)
+        line("При подключённой сети отправка работает в обоих режимах. В настройках сна ONYX выберите «Отключить».", 14, 8)
         rule()
         line("Проверка Wi-Fi", 18, 16, true)
         detail = line("", 15, 5)
@@ -141,6 +155,7 @@ class MainActivity : Activity() {
         permit.isEnabled = paired && !testing && wifi != null
         demand.isEnabled = permit.isEnabled && permit.isChecked
         pull.isEnabled = demand.isEnabled
+        sleepWifi.isEnabled = permit.isEnabled && permit.isChecked
         val state = wifi?.wifiState
         val on = state == WifiManager.WIFI_STATE_ENABLED
         val off = state == WifiManager.WIFI_STATE_DISABLED

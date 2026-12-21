@@ -15,7 +15,16 @@ private class Radio(var up: Boolean) : DemandPolicy.Port {
     override fun disabled() = !up && !changing
     override fun temporary() = pending
     override fun owned() = saved
-    override fun arm(): Boolean { pending = alarmOK; return pending }
+    var canSleep = false
+    var wakeDuringArm = false
+    var sleepLoan = false
+    override fun sleepEnabled() = canSleep
+    override fun arm(sleep: Boolean): Boolean {
+        sleepLoan = sleep
+        pending = alarmOK
+        if (wakeDuringArm) interactive = true
+        return pending
+    }
     override fun clear() { pending = false }
     override fun remember(value: Boolean): Boolean { saved = value; return true }
     override fun request(on: Boolean): Boolean {
@@ -59,4 +68,36 @@ fun main() {
     r.accepted = true
     check(DemandPolicy.finish(r) && !r.up && !r.pending)
     println("ok demand radio policy")
+    r.interactive = false
+    check(!act("sleep_borrow"))
+    r.canSleep = true
+    r.interactive = true
+    check(!act("sleep_borrow"))
+    r.interactive = false
+    r.up = true
+    check(!act("sleep_borrow") && !r.pending && r.up)
+    r.up = false
+    r.changing = true
+    check(!act("sleep_borrow"))
+    r.changing = false
+    r.wakeDuringArm = true
+    check(!act("sleep_borrow") && !r.pending && !r.up)
+    r.wakeDuringArm = false
+    r.interactive = false
+    r.enabled = false
+    check(!act("sleep_borrow"))
+    r.enabled = true
+    r.accepted = false
+    check(!act("sleep_borrow") && !r.pending)
+    r.accepted = true
+    r.alarmOK = false
+    check(!act("sleep_borrow") && !r.pending)
+    r.alarmOK = true
+    check(act("sleep_borrow") && r.sleepLoan && r.pending && !r.saved && r.up)
+    check(!act("sleep_borrow"))
+    r.interactive = true
+    r.canSleep = false
+    check(DemandPolicy.finish(r) && !r.up && !r.pending && !r.saved)
+    check(!RadioPolicy.run(r, "restore") && !r.up)
+    println("ok sleep Wi-Fi policy")
 }

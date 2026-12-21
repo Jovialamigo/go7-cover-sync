@@ -30,6 +30,7 @@ class WifiProvider : ContentProvider() {
         // "expire" is internal to the non-exported alarm receiver.
         val known = when (method) {
             "sleeping", "ready", "off", "restore", "enter", "leave", "delay",
+            "sleep_borrow", "sleep_active", "sleep_finish",
             "auto_pull", "changing", "temporary", "demand", "borrow", "finish", "enable", "disable", "toggle" -> true
             else -> false
         }
@@ -76,7 +77,8 @@ class WifiProvider : ContentProvider() {
                 override fun disabled() = wifi.wifiState == WifiManager.WIFI_STATE_DISABLED
                 override fun temporary() = pref.getBoolean("temporary", false) &&
                     pref.getInt("dueBoot", -1) == boot
-                override fun arm() = SleepTimer.schedule(ctx, pref, boot, temporary = true)
+                override fun sleepEnabled() = pref.getBoolean("sleep_wifi", false)
+                override fun arm(sleep: Boolean) = SleepTimer.schedule(ctx, pref, boot, temporary = true, sleep = sleep)
                 override fun clear() = SleepTimer.cancel(ctx, pref)
                 override fun owned() = pref.getInt("boot", -1) == boot
                 override fun remember(value: Boolean) = pref.edit().putInt("boot", if (value) boot else -1).commit()
@@ -89,9 +91,15 @@ class WifiProvider : ContentProvider() {
             }
 
             val demand = pref.getBoolean("demand", true)
+            fun sleepLoan() = port.temporary() && pref.getBoolean("sleepLoan", false)
             fun finish(): Boolean {
                 val temporary = port.temporary()
+                val sleep = sleepLoan()
                 val ok = DemandPolicy.finish(port)
+                if (sleep) {
+                    val note = if (ok) "  Временный Wi-Fi. Запрос отключения принят" else "  Проверьте отключение Wi-Fi"
+                    pref.edit().putString("off", time() + note).remove("wake").commit()
+                }
                 Log.i(SleepTimer.TAG, "finish temporary=$temporary ok=$ok")
                 return ok
             }
@@ -103,8 +111,11 @@ class WifiProvider : ContentProvider() {
                 }
                 "temporary" -> return port.temporary()
                 "demand" -> return port.allowed() && demand
-                "finish" -> return finish()
-                "borrow", "enable", "disable", "toggle" -> {
+                "finish" -> return !sleepLoan() && finish()
+                "sleep_finish" -> return !sleepLoan() || finish()
+                "sleep_active" -> return sleepLoan() && port.allowed() && port.sleepEnabled() &&
+                    !port.awake() && SystemClock.elapsedRealtime() < pref.getLong("due", 0)
+                "sleep_borrow", "borrow", "enable", "disable", "toggle" -> {
                     if (command == "borrow" && !demand) return false
                     val ok = DemandPolicy.start(port, command)
                     Log.i(SleepTimer.TAG, "$command temporary=${port.temporary()} ok=$ok")
@@ -130,7 +141,7 @@ class WifiProvider : ContentProvider() {
                 )
                 if (!current) return false
                 if (port.temporary()) return finish()
-                pref.edit().remove("due").remove("dueBoot").remove("temporary").commit()
+                pref.edit().remove("due").remove("dueBoot").remove("temporary").remove("sleepLoan").commit()
                 if (port.owned() || !RadioPolicy.run(port, "sleeping")) return false
             }
             val op = if (expired) "off" else command

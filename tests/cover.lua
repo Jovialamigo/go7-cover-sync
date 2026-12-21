@@ -337,3 +337,124 @@ automatic("round trip",12,10,temporaryGet)
 automatic("toggle off",12,10,temporaryGet)
 automatic("close",12,10,temporaryGet)
 automatic("switch book",12,10,temporaryGet)
+
+-- Drive the actual suspend/resume hooks with an initially disabled adapter.
+-- Enabling the adapter and joining a network are deliberately separate events.
+local function sleepWifi(m, expected)
+    events,mode,current,server,test,used="",m,10,10,false,false
+    active,scheduled,awake,owned,radio=false,false,true,false,m=="connected"
+    tasks,temporary,actions={},false,{}
+    local clock, enabled, loan, joined, attempt=0,m~="opt out",false,radio,0
+    local alerts=0
+    local oldCall,oldInfo,oldTime=j.callObjectMethod,package.loaded.android.getNetworkInfo,package.loaded.socket.gettime
+    local oldShow=ui.show
+    G_reader_settings=nil
+    package.loaded.socket.gettime=function() return 100+clock end
+    package.loaded.android.getNetworkInfo=function() return radio and joined and 1 or 0,1 end
+    ui.show=function() alerts=alerts+1 end
+    ui.scheduleIn=function(_,delay,f) table.insert(tasks,{delay,f}) end
+    function j:callObjectMethod(obj,name,sig,...)
+        local _,op=...
+        if op=="auto_pull" then return {ok=m=="auto interrupted" and awake and clock==0} end
+        if op=="temporary" then return {ok=loan or temporary} end
+        if op=="demand" then return {ok=m~="demand off"} end
+        if op=="sleep_borrow" then
+            attempt=attempt+1
+            if not enabled or awake or loan or radio or owned or temporary or m=="denied" then return {ok=false} end
+            loan,radio=true,true
+            note("borrow")
+            return {ok=true}
+        end
+        if op=="sleep_active" then return {ok=loan and not awake and enabled} end
+        if op=="sleep_finish" then
+            if loan then
+                note("release")
+                radio,joined,loan=false,false,false
+            end
+            return {ok=true}
+        end
+        if loan and (op=="off" or op=="delay" or op=="finish" or op=="sleeping") then
+            note("wrong owner")
+            return {ok=false}
+        end
+        return oldCall(self,obj,name,sig,...)
+    end
+    local p={path="mock",onReaderReady=function() end,settings={username="m",userkey="m",
+        custom_server="https://sync.crosspointreader.com"},ui={document=d,rolling={current_page=10,xpointer="10"}},
+        device_id="reader",getDocumentDigest=function() return "id" end,
+        getLastProgress=function() return tostring(current) end,getLastPercent=function() return current/100 end,
+        getProgress=function() error("unexpected pull") end,updateProgress=function() error("unexpected push") end}
+    register(p)
+    p:onReaderReady()
+    if m=="auto interrupted" then table.remove(tasks,1)[2]() end
+    current=m=="backward" and 9 or m=="equal" and 10 or m=="within" and 10.1 or 11
+    p.ui.rolling.current_page=math.floor(current)
+    if m=="conflict" then server=12 end
+    if m=="same page conflict" then server=10.4 end
+    awake=m=="app switch"
+    p:onSuspend()
+    p:onSuspend()
+    local ticks=0
+    while #tasks>0 do
+        ticks=ticks+1 assert(ticks<200)
+        local run=table.remove(tasks,1)
+        clock=clock+run[1]
+        if loan and clock>=1.5 and m~="offline" then joined=true end
+        if loan and m=="disable during connect" then enabled=false end
+        if loan and m=="early wake" and not awake then awake=true p:onResume() end
+        if loan and m=="close" then p:onCloseDocument() end
+        if loan and m=="timeout jump" then clock=17 end
+        if events=="borrow get " then
+            if m=="disabled after GET" then enabled=false end
+            if m=="moved" then current=12 p.ui.rolling.current_page=12 end
+            if m=="dropped" then joined=false end
+            if m=="resume before PUT" and not awake then awake=true p:onResume() end
+        end
+        run[2]()
+    end
+    if m=="offline" then assert(clock>=15 and clock<15.5) end
+    if m~="close" then
+        awake=true
+        p:onResume()
+        while #tasks>0 do table.remove(tasks,1)[2]() end
+    end
+    assert(attempt<=1 and not loan and not temporary and not scheduled and not owned and alerts==0,m.." leaked state")
+    assert(radio==(m=="connected") and events==expected,m.." got "..events)
+    j.callObjectMethod,package.loaded.android.getNetworkInfo,package.loaded.socket.gettime=oldCall,oldInfo,oldTime
+    ui.show=oldShow
+    print("ok sleep wifi",m)
+end
+
+local sent="borrow get put release "
+local skipped="borrow get release "
+sleepWifi("forward",sent)
+sleepWifi("within",sent)
+sleepWifi("demand off",sent)
+sleepWifi("opt out","")
+sleepWifi("connected","get put off on ")
+sleepWifi("denied","")
+sleepWifi("equal",skipped)
+sleepWifi("backward","")
+sleepWifi("conflict",skipped)
+sleepWifi("same page conflict",skipped)
+sleepWifi("wrong",skipped)
+sleepWifi("offline","borrow release ")
+sleepWifi("timeout jump","borrow release ")
+sleepWifi("GET failed",skipped)
+sleepWifi("read timeout","borrow get get release ")
+sleepWifi("write timeout",sent)
+sleepWifi("bad id",sent)
+sleepWifi("bad",sent)
+sleepWifi("wake PUT",sent)
+sleepWifi("wake GET",skipped)
+sleepWifi("fork error","borrow release ")
+sleepWifi("hang",skipped)
+sleepWifi("app switch","")
+sleepWifi("early wake","borrow release ")
+sleepWifi("disable during connect","borrow release ")
+sleepWifi("close","borrow release ")
+sleepWifi("disabled after GET",skipped)
+sleepWifi("moved",skipped)
+sleepWifi("dropped",skipped)
+sleepWifi("resume before PUT",skipped)
+sleepWifi("auto interrupted","start finish "..sent)

@@ -6,7 +6,8 @@ object DemandPolicy {
     interface Port : RadioPolicy.Port {
         fun disabled(): Boolean
         fun temporary(): Boolean
-        fun arm(): Boolean
+        fun sleepEnabled(): Boolean
+        fun arm(sleep: Boolean): Boolean
         fun clear()
     }
 
@@ -19,21 +20,25 @@ object DemandPolicy {
     }
 
     fun start(p: Port, action: String): Boolean {
-        if (!p.allowed() || !p.awake() || p.temporary() || p.owned()) return false
+        val sleep = action == "sleep_borrow"
+        fun permitted() = p.allowed() && (if (sleep) !p.awake() && p.sleepEnabled() else p.awake())
+        if (!permitted() || p.temporary() || p.owned()) return false
         val on = p.on()
+        // Never turn an existing connection into one that must stay off on wake.
+        if (sleep && on) return false
         if (!on && !p.disabled()) return false // changing state or unknown
         val target = when (action) {
-            "borrow", "enable" -> true
+            "borrow", "sleep_borrow", "enable" -> true
             "disable" -> false
             "toggle" -> !on
             else -> return false
         }
         if (on == target) return true
-        val temporary = action == "borrow"
-        if (temporary && !p.arm()) return false
+        val temporary = sleep || action == "borrow"
+        if (temporary && !p.arm(sleep)) return false
         var accepted = false
         try {
-            accepted = p.awake() && p.allowed() && p.request(target)
+            accepted = permitted() && (!sleep || p.disabled()) && p.request(target)
             return accepted
         } finally {
             if (temporary && !accepted) p.clear()

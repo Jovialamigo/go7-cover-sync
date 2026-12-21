@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 0.6
+# Build and test GO7 Cover Sync 0.7
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -31,6 +31,16 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
 
+## Local checks for 0.7
+
+The new sleep Wi-Fi control is opt-in. The 101 Lua scenarios include 31 tests for this path, covering connection delay, conflicts, wake events, cancellation, disabled options, timeouts and cleanup. The JVM tests exercise the opt-in check and ownership before and after the alarm is armed. These tests simulate networking.
+
+## Device checks for 0.7
+
+On a BOOX Go 7 connected over USB, Wi-Fi and automatic pulls started off. With **Wi-Fi при засыпании** enabled, the magnetic cover triggered Android’s Hall sensor. KOReader connected to CrossPoint and confirmed the same EPUB position. It skipped the duplicate write. Android’s Wi-Fi controller returned to the disabled state after 8.86 seconds of temporary Wi-Fi. Wi-Fi stayed off after the cover reopened.
+
+In a separate ADB-triggered sleep cycle, a temporary test patch allowed one write after confirming the exact same position. CrossPoint acknowledged it with HTTP 200. The production patch then read back the updated timestamp and skipped another write. The saved book metadata was unchanged. A cover-triggered upload after reading further on battery power and its battery cost remain untested.
+
 ## Device checks for 0.6
 
 All 70 Lua scenarios passed, including 27 automatic pull scenarios. The JVM policy and timer tests passed. A clean rebuild matched the DEX, manifest and resources in the signed APK. The release uses the same signing certificate as 0.5.
@@ -47,6 +57,6 @@ An isolated test client supplied a forward position and simulated a successful u
 - [WifiProvider.kt](src/WifiProvider.kt) checks the caller and dispatches operations. [RadioPolicy.kt](src/RadioPolicy.kt) tracks whether the helper should restore Wi-Fi.
 - [DemandPolicy.kt](src/DemandPolicy.kt) handles manual switches and records whether the current connection is temporary.
 - [SleepTimer.kt](src/SleepTimer.kt) handles the temporary ONYX override and the one-shot alarm. The companion targets SDK 28 for Wi-Fi control on the tested device.
-- [MainActivity.kt](src/MainActivity.kt) provides separate controls for automatic pulls and Wi-Fi on demand, a four-second Wi-Fi test and the last sleep result. [AndroidManifest.xml](src/AndroidManifest.xml) lists permissions and components.
+- [MainActivity.kt](src/MainActivity.kt) provides separate controls for automatic pulls, Wi-Fi on demand and Wi-Fi at sleep, a four-second Wi-Fi test and the last sleep result. [AndroidManifest.xml](src/AndroidManifest.xml) lists permissions and components.
 
 The Lua patch carries the [AGPL-3.0-or-later](LICENSES/AGPL-3.0-or-later.txt) identifier. No separate license has been specified for the Android sources.
