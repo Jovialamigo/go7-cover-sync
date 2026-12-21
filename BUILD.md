@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 0.7
+# Build and test GO7 Cover Sync 0.9
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -31,6 +31,32 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
 
+## Lua 0.9 with Android companion 0.9
+
+The signed APK advances the Android version code to 9. Its behavior matches the 0.8 companion used for the BOOX comparison tests.
+
+Run the Lua suite for both directions, including deliberate rewinds, initial upload, same-page offsets, changed responses, dismissal, sleep, rollback and lost acknowledgments. The explicit upload uses only the progress fields on CrossPoint’s /api/v1/progress route. Ordinary pushes retain the KOSync endpoint. The button must remain read-only until selection.
+
+On the BOOX Go 7, compare an exact match and close the dialog. Turn one page, compare again and choose the server location. Check the original XPointer and unchanged server timestamp. Test overwrites with mock data or an isolated account.
+
+## Lua revision 0.8.1
+
+The Android companion stays at 0.8. With a backed-up test EPUB, compare the ID saved in KOReader with the file fingerprint. A stale ID must block manual and automatic GO7 transfers before network access. Restore the correct ID and verify that the same page and XPointer are still open. With the server already at that position, check for an exact match and no duplicate PUT. The Lua suite also covers a changed file between GET and PUT.
+
+## Checks for 0.8
+
+The JVM tests cover the CPU hold timeout, duplicate calls, denied acquisition, expiry, failure cleanup and early release. The 106 Lua scenarios include loss of the hold before a transfer and between the read and write. KOReader waits up to two seconds for the helper to start its private foreground service before requesting Wi-Fi. The helper uses a non-reference-counted Android partial wake lock tagged `GO7Cover:SleepSync`. A 55-second timeout allows 15 seconds for joining Wi-Fi, three 12-second worker limits, a 1-second retry delay and a 3-second margin.
+
+### BOOX Go 7 battery test
+
+In an initial build, Android marked the cached provider’s partial wake lock as disabled even though the helper saw it as held. The final build runs a short-lived foreground service. In a USB control run Android reported an active partial wake lock and a 3.254 s hold. An early wake in another USB run cancelled the transfer and released the hold after 0.730 s.
+
+With USB disconnected, Wi-Fi off and automatic pulls off, closing the magnetic cover triggered sleep. The Android power log recorded a 5.386 s partial wake lock. It started before the temporary Wi-Fi request and covered the CrossPoint response. The positions matched, so KOReader skipped the duplicate write. The controller returned to the disabled state 5.823 s after cover closure. Wi-Fi stayed off after wake and the service had stopped. The book metadata, gestures, queue and guard patch matched their backups.
+
+A separate battery-powered run verified a real upload after advancing in the book. Android recorded the magnetic cover closing with USB disconnected. KOReader checked the previous position on CrossPoint, sent one update and received HTTP 200 with a new timestamp. The partial wake lock lasted 4.269 s. The Wi-Fi controller returned to the disabled state 4.835 s after cover closure.
+
+A subsequent server read returned the uploaded position and the same timestamp. After the reader moved back, the manual push guard blocked the older position and the next sleep event skipped the backward write. Long-term battery consumption remains unmeasured.
+
 ## Local checks for 0.7
 
 The new sleep Wi-Fi control is opt-in. The 101 Lua scenarios include 31 tests for this path, covering connection delay, conflicts, wake events, cancellation, disabled options, timeouts and cleanup. The JVM tests exercise the opt-in check and ownership before and after the alarm is armed. These tests simulate networking.
@@ -56,6 +82,8 @@ An isolated test client supplied a forward position and simulated a successful u
 - [2-go7-cover-sync.lua](2-go7-cover-sync.lua) attaches to the KOReader progress sync plugin, validates the position and calls the helper through Android JNI.
 - [WifiProvider.kt](src/WifiProvider.kt) checks the caller and dispatches operations. [RadioPolicy.kt](src/RadioPolicy.kt) tracks whether the helper should restore Wi-Fi.
 - [DemandPolicy.kt](src/DemandPolicy.kt) handles manual switches and records whether the current connection is temporary.
+- [SyncService.kt](src/SyncService.kt) promotes the helper only for a sleep transfer. It stops on completion, cancellation or timeout.
+- [SyncHold.kt](src/SyncHold.kt) manages a bounded CPU hold for one sleep sync.
 - [SleepTimer.kt](src/SleepTimer.kt) handles the temporary ONYX override and the one-shot alarm. The companion targets SDK 28 for Wi-Fi control on the tested device.
 - [MainActivity.kt](src/MainActivity.kt) provides separate controls for automatic pulls, Wi-Fi on demand and Wi-Fi at sleep, a four-second Wi-Fi test and the last sleep result. [AndroidManifest.xml](src/AndroidManifest.xml) lists permissions and components.
 

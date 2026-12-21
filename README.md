@@ -1,10 +1,38 @@
-# GO7 Cover Sync 0.7
+# GO7 Cover Sync 0.9
 
 [Инструкция на русском](README.ru.md) · [Build and test](BUILD.md)
 
-**Wi-Fi at sleep** lets KOReader temporarily connect to a saved network to sync EPUB progress to CrossPoint. The new option defaults to off and works independently of automatic pulls and manual Wi-Fi on demand. In a [magnetic cover test on BOOX Go 7](BUILD.md#device-checks-for-07), KOReader confirmed the position on CrossPoint, skipped a duplicate upload and switched Wi-Fi off before the cover reopened.
+[APK 0.9](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v0.9/GO7-CoverSync.apk) · [Lua 0.9](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v0.9/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v0.9/SHA256SUMS)
 
-**Upgrade both files together.** Use the APK and Lua patch from the same version. Check [releases](https://github.com/Jovialamigo/go7-cover-sync/releases) for signed builds or see the [build instructions](BUILD.md#android-companion) for unreleased changes. An in-place update requires the same signing certificate. Quit KOReader, install the signed APK over the previous release, then replace `2-go7-cover-sync.lua` in the patches directory. To verify both downloads, place the checksum file alongside them and run `shasum -a 256 -c SHA256SUMS`.
+**Compatibility with APK 0.8.** If the 0.8 companion is installed, fully quit KOReader, replace only `2-go7-cover-sync.lua` and reopen the book. Upgrading from 0.7 or earlier requires both files.
+
+## Compare progress
+
+With an EPUB open, choose **Gesture manager → gesture → Reader → Сравнить прогресс**. Assign it directly or add it to a quick menu alongside push and pull. The patch leaves existing bindings intact.
+
+Comparison reads CrossPoint and displays both locations using the BOOX page layout. It differentiates locations on the same page. An exact match offers only Close.
+
+- **BOOX → заменить на сервере** explicitly replaces the server position, including a rewind. An empty record offers an initial upload.
+- **CrossPoint → открыть на BOOX** opens the server location even when earlier or from this BOOX.
+- **Отмена** cancels without changing either location.
+
+The patch rechecks the EPUB and both positions after selection and reads back an explicit upload. A concurrent change can still occur between the final read and write. Avoid simultaneous pushes and compare again after any unconfirmed upload. The ordinary sleep path retains its existing conflict checks.
+
+Temporary Wi-Fi is released during the decision and requested again to apply the choice. With Wi-Fi on demand disabled, connect first.
+
+### EPUB identity check
+
+Select binary matching and disable KOReader's built-in automatic sync. GO7 compares the KOSync document ID with KOReader's sampled file fingerprint, calculated using `util.partialMD5` on the open EPUB. It repeats the check at sync boundaries, including before an upload after the server read.
+
+A mismatch or unreadable file cancels the transfer. Manual actions show a warning. Background operations log `EPUB identity blocked` quietly. Back up the EPUB and its entire `.sdr` folder, then verify which book owns the server position before repairing the ID. GO7 never rewrites IDs automatically. This check covers GO7 progress transfers only. Other clients and annotation plugins operate independently.
+
+## Companion 0.8 changes
+
+On battery power, BOOX can suspend the CPU while Wi-Fi is still connecting. Version 0.8 requests a timed Android `PARTIAL_WAKE_LOCK` before starting sleep sync. The screen stays off. This works with both an existing connection and temporary Wi-Fi. The optional **Wi-Fi при засыпании** switch still defaults to off.
+
+Android can disable a cached app’s wake lock. A short-lived foreground service with a silent notification keeps the helper active during sleep sync. The service stops when the operation ends. KOReader asks the companion to release the hold after sync, cancellation, an error or an early wake. The hold covers connection setup, progress verification and any guarded upload. Android receives a 55-second timeout as a fallback. The independent 60-second temporary Wi-Fi cleanup alarm remains in place. Manual sync and automatic pulls do not acquire this hold.
+
+**Upgrading from 0.7 or earlier.** Use the APK and Lua patch from this bundle. Check [releases](https://github.com/Jovialamigo/go7-cover-sync/releases) for signed builds or see the [build instructions](BUILD.md#android-companion) for unreleased changes. An in-place update requires the same signing certificate. Quit KOReader, install the signed APK over the previous release, then replace `2-go7-cover-sync.lua` in the patches directory. To verify both downloads, place the checksum file alongside them and run `shasum -a 256 -c SHA256SUMS`.
 
 **Experimental, device specific.** Designed for ONYX 4.3.1, Android 13 and KOReader v2026.07.1. The companion has a Russian interface. This is an independent project. It uses an ONYX power setting and requires a compatible KOReader build with user patches enabled.
 
@@ -33,7 +61,7 @@ In an open book, go to **Gesture manager → choose a gesture → Reader**. Assi
 
 ## First sleep check
 
-Enable **Wi-Fi при засыпании** and disable automatic pulls. Save the network, then switch Wi-Fi off. Start with the exact same position on both devices. Keep the book open, close the cover for about 25 seconds, then reopen it. Check that Wi-Fi is off again. In `/sdcard/koreader/patches/go7-cover.log`, look for `ready`, `sleep temporary start`, `already synced` and `sleep temporary finish true`. The app's **Последний цикл сна** section reports the last switch. Logs can reveal reading times and page numbers. Review them before sharing.
+Enable **Wi-Fi при засыпании** and disable automatic pulls. Save the network, then switch Wi-Fi off. Start with the exact same position on both devices. Keep the book open, close the cover for about 25 seconds, then reopen it. Check that Wi-Fi is off again. In `/sdcard/koreader/patches/go7-cover.log`, look for `ready`, `sleep CPU acquired`, `sleep temporary start`, `already synced` `sleep temporary finish true` and `sleep CPU release true`. The app's **Последний цикл сна** section reports the last switch. Logs can reveal reading times and page numbers. Review them before sharing.
 
 ## What happens at sleep
 
@@ -53,12 +81,12 @@ The starting position comes from the open book, the last confirmed push or an ex
 
 ## Permissions and limits
 
-- KOReader communicates with CrossPoint. The companion receives operation names through an Android content provider. It checks the KOReader package and signing certificate. It requests only `ACCESS_WIFI_STATE` and `CHANGE_WIFI_STATE`. It has no Internet permission, boot receiver or persistent service.
+- KOReader communicates with CrossPoint. The companion receives operation names through an Android content provider. It checks the KOReader package and signing certificate. It requests `ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`, `WAKE_LOCK` and `FOREGROUND_SERVICE`. It has no Internet permission, boot receiver or persistent service.
 - Wi-Fi changes affect the entire device. The companion temporarily asks ONYX to keep Wi-Fi available while a supported book is open. If KOReader crashes, reopen and close the book normally or reboot. Check Wi-Fi manually if needed. Android may delay the timer in deep sleep.
 - [Previous 0.6 device checks](BUILD.md#device-checks-for-06) cover real reads, cancellation and simulated uploads. Other network features such as OPDS and translation keep their existing behavior.
 
 ## Remove
 
-Clear any GO7 Wi-Fi gestures you assigned. Close the book and quit KOReader. Remove `2-go7-cover-sync.lua`, disable control in the companion and uninstall the APK. Leave native Wi-Fi sleep behavior set to Disconnect. Keep the book's metadata intact.
+Clear any GO7 comparison and Wi-Fi gestures you assigned. Close the book and quit KOReader. Remove `2-go7-cover-sync.lua`, disable control in the companion and uninstall the APK. Leave native Wi-Fi sleep behavior set to Disconnect. Keep the book's metadata intact.
 
 [Lua patch license · AGPL-3.0-or-later](LICENSES/AGPL-3.0-or-later.txt) · [Android sources](src/) · [Tests](tests/)

@@ -3,6 +3,7 @@ package local.go7.sleepwifi
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.database.Cursor
@@ -30,6 +31,7 @@ class WifiProvider : ContentProvider() {
         // "expire" is internal to the non-exported alarm receiver.
         val known = when (method) {
             "sleeping", "ready", "off", "restore", "enter", "leave", "delay",
+            "sync_begin", "sync_held", "sync_end",
             "sleep_borrow", "sleep_active", "sleep_finish",
             "auto_pull", "changing", "temporary", "demand", "borrow", "finish", "enable", "disable", "toggle" -> true
             else -> false
@@ -62,9 +64,60 @@ class WifiProvider : ContentProvider() {
         fun prefs(ctx: Context): SharedPreferences = ctx.getSharedPreferences("wifi", Context.MODE_PRIVATE)
         private fun time() = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date())
 
+        private val hold = SyncHold()
+
+        private var session = 0L
+        private var service: SyncService? = null
+
+        private fun releaseCpu(reason: String) {
+            val running = service
+            session = 0L
+            service = null
+            val ms = hold.end(SystemClock.elapsedRealtime())
+            if (ms != null) Log.i(SleepTimer.TAG, "CPU release reason=$reason duration_ms=$ms")
+            running?.finishSession()
+        }
+
+        // Generation checks prevent a delayed start or destruction from
+        // reviving or tearing down the next transfer after a rapid wake.
+        @Synchronized
+        fun stopSession(token: Long, reason: String) {
+            if (token != 0L && token == session) {
+                service = null
+                releaseCpu(reason)
+            }
+        }
+
+        @Synchronized
+        fun activate(owner: SyncService, token: Long): Boolean {
+            if (token == 0L || token != session) return false
+            val power = owner.getSystemService(PowerManager::class.java)
+            val now = SystemClock.elapsedRealtime()
+            val eligible = power != null && !power.isInteractive && now - token < 2000 &&
+                prefs(owner).getBoolean("enabled", false)
+            val ok = hold.begin(now, eligible) { cpuLock(checkNotNull(power)) }
+            Log.i(SleepTimer.TAG, "CPU acquire held=$ok foreground=true")
+            if (ok) service = owner else session = 0L
+            return ok
+        }
+
+        private fun cpuLock(power: PowerManager): SyncHold.Lock {
+            val lock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GO7Cover:SleepSync")
+            lock.setReferenceCounted(false)
+            return object : SyncHold.Lock {
+                override fun acquire(timeoutMs: Long) = lock.acquire(timeoutMs)
+                override fun held() = lock.isHeld
+                override fun release() = lock.release()
+            }
+        }
+
         // Serialize Binder, UI and timer requests that update the same preferences.
         @Synchronized
         fun execute(ctx: Context, command: String, deadline: Long): Boolean {
+            if (command == "sync_end" || command == "leave" || command == "enter") {
+                releaseCpu(command)
+                if (command == "sync_end") return true
+            }
             val pref = prefs(ctx)
             val wifi = ctx.getSystemService(WifiManager::class.java) ?: return false
             val power = ctx.getSystemService(PowerManager::class.java) ?: return false
@@ -104,6 +157,21 @@ class WifiProvider : ContentProvider() {
                 return ok
             }
             when (command) {
+                "sync_begin" -> {
+                    val eligible = port.allowed() && !port.awake() && !port.owned() &&
+                        !port.temporary() && (port.on() || port.sleepEnabled())
+                    if (!eligible || session != 0L) return false
+                    session = SystemClock.elapsedRealtime()
+                    try {
+                        val intent = Intent(ctx, SyncService::class.java).putExtra("session", session)
+                        if (ctx.startForegroundService(intent) != null) return true
+                    } catch (_: RuntimeException) {
+                        Log.w(SleepTimer.TAG, "cannot start sleep service")
+                    }
+                    session = 0L
+                    return false
+                }
+                "sync_held" -> return port.allowed() && !port.awake() && hold.active(SystemClock.elapsedRealtime())
                 "auto_pull" -> return port.allowed() && port.awake() && pref.getBoolean("auto_pull", false)
                 "changing" -> return port.allowed() && when (wifi.wifiState) {
                     WifiManager.WIFI_STATE_ENABLING, WifiManager.WIFI_STATE_DISABLING -> true
@@ -140,6 +208,7 @@ class WifiProvider : ContentProvider() {
                     boot, SystemClock.elapsedRealtime()
                 )
                 if (!current) return false
+                if (sleepLoan()) releaseCpu("alarm")
                 if (port.temporary()) return finish()
                 pref.edit().remove("due").remove("dueBoot").remove("temporary").remove("sleepLoan").commit()
                 if (port.owned() || !RadioPolicy.run(port, "sleeping")) return false

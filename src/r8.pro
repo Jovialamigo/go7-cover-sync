@@ -4,3 +4,4 @@
 -dontwarn java.lang.invoke.StringConcatFactory
 -dontwarn org.jetbrains.annotations.**
 -dontwarn java.lang.invoke.LambdaMetafactory
+-keep public class local.go7.sleepwifi.SyncService { public <init>(); }

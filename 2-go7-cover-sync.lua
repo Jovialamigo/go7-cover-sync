@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- GO7 Cover Sync 0.7 (experimental). KOReader Android / EPUB / CrossPoint.
--- Requires local.go7.sleepwifi 0.7 and native Wi-Fi off on sleep. Keep KOReader auto-sync off.
+-- GO7 Cover Sync 0.9 (experimental). KOReader Android / EPUB / CrossPoint.
+-- Requires local.go7.sleepwifi 0.8 and native Wi-Fi off on sleep. Keep KOReader auto-sync off.
 local ok, android = pcall(require, "android")
 if not ok or android.app.activity.sdkVersion < 29 then return end
 local UI = require("ui/uimanager")
@@ -89,23 +89,48 @@ local function locate(d,xp)
     local n=d:getPageFromXPointer(xp)
     if n and n>=1 and n<=d:getPageCount() then return n end
 end
+-- KOReader can reuse a stale partial_md5_checksum from the sidecar.
+-- Check the actual file again at transfer boundaries. Never repair on the fly.
+local function verifiedId(p)
+    local ok, id, actual = pcall(function()
+        if p.settings.checksum_method and p.settings.checksum_method ~= 0 then return end
+        return p:getDocumentDigest(), require("util").partialMD5(p.ui.document.file)
+    end)
+    if ok and type(actual) == "string" and actual ~= "" and actual == id then return id end
+    log("EPUB identity blocked", ok and actual and id and "mismatch" or "unavailable")
+    return nil, "Не удалось подтвердить ID книги по файлу EPUB. Синхронизация отменена."
+end
+
 local function snapshot(p)
     local d,s=p.ui and p.ui.document,p.settings
     if not d or not p.ui.rolling or not d.file:lower():match("%.epub$") or UI.looper
         or s.auto_sync or not s.username or not s.userkey or not p.device_id
         or (s.custom_server or ""):gsub("/$","")~=host then return end
-    local id,xp,page,pct=p:getDocumentDigest(),p:getLastProgress(),d:getCurrentPage(),p:getLastPercent()
-    if not id or not page or not pct or not (pct>=0 and pct<=1)
+    local id, reason = verifiedId(p)
+    if not id then return nil, reason end
+    local xp,page,pct=p:getLastProgress(),d:getCurrentPage(),p:getLastPercent()
+    if not page or not pct or not (pct>=0 and pct<=1)
         or page~=p.ui.rolling.current_page or locate(d,xp)~=page then return end
     return {doc=d,id=id,xp=xp,page=page,pct=pct,offset=p.ui.rolling.current_pos}
 end
 local function same(a,b)
     return a and b and a.doc==b.doc and a.id==b.id and a.xp==b.xp and a.page==b.page
 end
-local function client(p)
+local function client(p, explicit)
     local c=require("KOSyncClient"):new{custom_url=host,service_spec=p.path.."/api.json"}
     -- Only this instance uses the longer timeout. Keep KOSync defaults intact.
     local raw=c.client
+    -- The normal KOSync endpoint may silently ignore a deliberate rewind.
+    -- Only a user-confirmed BOOX choice uses CrossPoint's explicit edit API.
+    if explicit then
+        local fields={"document","progress","percentage","device","device_id"}
+        raw=require("Spore").new_from_lua{
+            base_url=host, methods={update_progress={
+                path="/api/v1/progress", method="PUT", required_params=fields,
+                payload=fields, expected_status={200,401},
+            }},
+        }
+    end
     local net=require("socketutil")
     local adapter={}
     function adapter:reset_middlewares(...) return raw:reset_middlewares(...) end
@@ -142,8 +167,8 @@ local function read(p,pos)
     else log("GET unavailable or invalid") end
     return r
 end
-local function push(p,pos)
-    local c=client(p)
+local function push(p,pos,explicit)
+    local c=client(p,explicit)
     -- Bypass the optional CrossPoint statistics/annotations listener and the KOSync queue.
     local send=c.crosspoint_stats_original or c.update_progress
     local stamp
@@ -191,18 +216,23 @@ end
 
 -- Keep network I/O off KOReader's UI thread. The child never touches JNI, CRE
 -- or UI. A bounded one-way pipe carries only a candidate, never credentials.
-local function worker(p, id, upload)
+local function worker(p, id, upload, comparison)
     local util = require("ffi/util")
     local json = require("json")
     local function fetch()
         if upload then
-            local ack = push(p, upload)
+            local ack = push(p, upload, comparison)
             return ack and json.encode{ack=ack} or ""
         end
         local result = ""
         local reader = client(p)
         reader:get_progress(p.settings.username, p.settings.userkey, id, function(ok, b)
-            if not ok or type(b) ~= "table" or b.document ~= id then return end
+            if not ok or type(b) ~= "table" then return end
+            if comparison and not next(b) then
+                result = json.encode{empty=true}
+                return
+            end
+            if b.document ~= id then return end
             if type(b.progress) ~= "string" or #b.progress > 4096 then return end
             local pct, stamp = tonumber(b.percentage), tonumber(b.timestamp)
             if not pct or not (pct >= 0 and pct <= 1) or not stamp or stamp <= 0 then return end
@@ -255,11 +285,28 @@ local function watermark(id, stamp)
     return old
 end
 
+local function applyPosition(p, pos, r, getAnchor, setAnchor)
+    local previous = getAnchor()
+    local ok, now = pcall(function()
+        p:syncToProgress(r.xp)
+        return snapshot(p)
+    end)
+    if not ok or not same(now, r) then
+        if p.ui.document == pos.doc then pcall(p.syncToProgress, p, pos.xp) end
+        setAnchor(previous)
+        return false
+    end
+    setAnchor(now)
+    watermark(pos.id, r.stamp)
+    return true
+end
+
 local function applyAuto(p, pos, r, getAnchor, setAnchor)
     if not r then return "unavailable" end
     local d = pos.doc
     local page = locate(d, r.xp)
     if not page or (page == 1 and r.pct*d:getPageCount() > 1.5) then return "invalid" end
+    if not same(pos, snapshot(p)) then return "cancel" end
     if page == pos.page and r.xp == pos.xp then
         setAnchor(pos)
         watermark(pos.id, r.stamp)
@@ -268,22 +315,94 @@ local function applyAuto(p, pos, r, getAnchor, setAnchor)
     if r.own then return "own" end
     if r.stamp <= watermark(pos.id) or r.stamp <= (p.go7_last_move or 0) then return "stale" end
     if page < pos.page or d:compareXPointers(pos.xp, r.xp) ~= 1 then return "behind" end
-    if p.ui.rolling.xpointer ~= pos.xp or not same(pos, snapshot(p)) or sleeping()
+    if p.ui.rolling.xpointer ~= pos.xp or sleeping()
         or not wifi("auto_pull") then return "cancel" end
-    local previous = getAnchor()
-    local ok, now = pcall(function()
-        p:syncToProgress(r.xp)
-        return snapshot(p)
-    end)
-    if not ok or not now or now.xp ~= r.xp or now.page ~= page or now.doc ~= d then
-        if p.ui.document == d then pcall(p.syncToProgress, p, pos.xp) end
-        setAnchor(previous)
-        return "rollback"
-    end
-    setAnchor(now)
-    watermark(pos.id, r.stamp)
-    log("auto applied", pos.page, now.page)
+    r.doc, r.id, r.page = d, pos.id, page
+    if not applyPosition(p, pos, r, getAnchor, setAnchor) then return "rollback" end
+    log("auto applied", pos.page, page)
     return "advanced"
+end
+
+-- Only the explicit choice path may replace newer progress in either direction.
+local function comparisonDialog(pos, remote, choose, dismiss)
+    local function line(name, r)
+        return string.format("%s    %d / %d    ·    %.2f%%", name, r.page,
+            pos.doc:getPageCount(), r.pct*100):gsub("%.", ",")
+    end
+    local equal = same(pos, remote)
+    local summary, headline = {}, "Какую позицию использовать?"
+    if equal then
+        headline = "Позиции совпадают"
+    elseif remote.empty then
+        headline = "На сервере ещё нет позиции"
+    elseif remote.page == pos.page then
+        local order = pos.doc:compareXPointers(pos.xp, remote.xp)
+        headline = order == 1 and "На этой странице CrossPoint дальше"
+            or order == -1 and "На этой странице BOOX дальше"
+            or "На одной странице разные места"
+    end
+    summary[1] = headline
+    summary[2] = line("BOOX", pos)
+    summary[3] = remote.empty and "CrossPoint    —" or line("CrossPoint", remote)
+    if remote.stamp then
+        summary[4] = "На сервере с "..os.date("%d.%m.%Y, %H:%M", remote.stamp)
+    end
+    local buttons = {}
+    local function button(text, side)
+        buttons[#buttons+1] = {{text=text, callback=function() choose(side) end}}
+    end
+    if not equal then
+        button(remote.empty and "Отправить с BOOX" or "BOOX → заменить на сервере", "local")
+        if not remote.empty then button("CrossPoint → открыть на BOOX", "server") end
+    end
+    button(equal and "Закрыть" or "Отмена")
+    return require("ui/widget/buttondialog"):new{
+        title=table.concat(summary, "\n"), title_align="center", width_factor=0.93,
+        buttons=buttons, tap_close_callback=dismiss,
+    }
+end
+
+local function compareResult(t, r, choice, showChoice, p, getAnchor, setAnchor)
+    local pos = t.pos
+    local unconfirmed = "Запись не подтверждена. Сравните прогресс заново."
+    if t.phase == "write" then
+        if not r or not r.ack then return "unconfirmed", unconfirmed end
+        t.phase, t.ack = "verify", r.ack
+        return "next"
+    end
+    if not r then
+        return "read failed", t.phase and unconfirmed or "Не удалось получить позицию CrossPoint."
+    end
+    if not r.empty then
+        r.doc, r.id, r.page = pos.doc, pos.id, locate(pos.doc, r.xp)
+        if not r.page or (r.page == 1 and r.pct*pos.doc:getPageCount() > 1.5)
+            or (p.view and p.view.view_mode == "scroll" and r.page > 1
+                and (pos.doc:getPosFromXPointer(r.xp) or 0) <= 0) then
+            return "invalid", "Не удалось найти позицию сервера в этом EPUB."
+        end
+    end
+    if t.phase == "verify" then
+        if not same(pos, r) or not r.own or r.stamp ~= t.ack then return "unconfirmed", unconfirmed end
+        setAnchor(pos)
+        watermark(pos.id, r.stamp)
+        return "confirmed", "Позиция BOOX сохранена на сервере."
+    end
+    if not choice then return showChoice(r) end
+    local old = choice.remote
+    if not (old.empty and r.empty) and not (same(old, r) and old.stamp == r.stamp
+        and old.pct == r.pct and old.own == r.own) then
+        return "conflict", "Позиция на сервере изменилась. Сравните заново."
+    end
+    if choice.side == "server" and not r.empty then
+        t.applying = true
+        if applyPosition(p, pos, r, getAnchor, setAnchor) then
+            return "applied", "Открыта позиция CrossPoint."
+        end
+        return "rollback", "Переход не подтверждён. Проверьте страницу."
+    end
+    if choice.side ~= "local" or same(pos, r) then return "cancel", "Изменений нет." end
+    t.phase = "write"
+    return "next"
 end
 
 -- Installed at ReaderReady, after the EPUB guard has wrapped getProgress.
@@ -291,16 +410,23 @@ end
 local function transfers(p, getAnchor, setAnchor)
     local job
     local get, update = p.getProgress, p.updateProgress
+    local function release(ticket)
+        local ok = true
+        if ticket.acquired and ticket.demand then ok = wifi("finish") end
+        ticket.acquired = false
+        if not ticket.auto and not ok and not sleeping() then notice("Проверьте отключение Wi-Fi.") end
+        return ok
+    end
     local function finish(reason)
         if not job then return false end
         local ticket = job
         job = nil
         if ticket.dispose then pcall(ticket.dispose) end
         local temporary = ticket.acquired and wifi("temporary")
-        local ok = true
-        if ticket.acquired and ticket.demand then ok = wifi("finish") end
+        local ok = release(ticket)
+        if ticket.dialog then UI:close(ticket.dialog) end
+        if ticket.wait then UI:close(ticket.wait) end
         log(ticket.auto and "auto end" or "manual end", reason, ok)
-        if not ticket.auto and not ok and not sleeping() then notice("Проверьте отключение Wi-Fi.") end
         return not ticket.auto, temporary
     end
     addActions(p, function() return job ~= nil end)
@@ -328,24 +454,56 @@ local function transfers(p, getAnchor, setAnchor)
         return "Прогресс отправлен."
     end
 
-    local function start(kind, trigger)
+    local function start(kind, trigger, choice)
         local auto = kind == "auto"
         if job and job.auto and not auto then finish("manual override") end
         if job then
             if not auto then notice("Идёт синхронизация.") end
             return
         end
-        local pos = snapshot(p)
+        local pos, reason = snapshot(p)
         if not pos or sleeping() then
-            if not auto then notice("Не удалось проверить позицию EPUB.") end
+            if not auto then notice(reason or "Не удалось проверить позицию EPUB.") end
             return
         end
         if kind == "pull" and not p._epub_pull_guard then
             return notice("Для загрузки нужен патч защиты позиции EPUB.")
         end
-        local ticket = {auto=auto, pos=pos, tries=0, demand=wifi("demand")}
+        local compare = kind == "compare"
+        if choice and (not same(choice.pos, pos) or choice.count ~= pos.doc:getPageCount()) then
+            return notice("Позиция изменилась. Сравните прогресс заново.")
+        end
+        local ticket = {auto=auto, compare=compare, pos=pos, tries=0, demand=wifi("demand")}
         job = ticket
         log(auto and "auto begin" or "manual begin", trigger or kind, pos.page)
+        if compare then
+            ticket.wait = require("ui/widget/infomessage"):new{
+                text=choice and "Проверяю выбранную позицию…" or "Сравниваю с CrossPoint…",
+                show_delay=0.4, dismissable=not choice, show_icon=false,
+                dismiss_callback=function()
+                    if job == ticket and ticket.wait then ticket.wait=nil; finish("dismiss") end
+                end,
+            }
+            UI:show(ticket.wait)
+        end
+        local function showChoice(remote)
+            -- No Wi-Fi lease is needed while the user is deciding.
+            release(ticket)
+            local wait = ticket.wait
+            ticket.wait = nil
+            UI:close(wait)
+            local count = pos.doc:getPageCount()
+            local function selectSide(side)
+                if job ~= ticket or not ticket.dialog then return end
+                finish(side or "dismiss")
+                if side then start("compare", nil, {side=side,pos=pos,remote=remote,count=count}) end
+            end
+            ticket.dialog = comparisonDialog(pos, remote, selectSide, function()
+                if job == ticket then ticket.dialog=nil; finish("dismiss") end
+            end)
+            UI:show(ticket.dialog)
+            return "waiting"
+        end
         local function poll()
             if job ~= ticket then return end
             local ok, reason, message = pcall(function()
@@ -363,13 +521,25 @@ local function transfers(p, getAnchor, setAnchor)
                         UI:scheduleIn(0.1, poll)
                         return "waiting"
                     end
+                    ticket.result, ticket.dispose = nil, nil
                     if timedOut and not ticket.retried then
                         -- Recheck position, opt-in and connectivity before one more GET.
                         ticket.retried = true
-                        ticket.result, ticket.dispose = nil, nil
-                        log("auto retry")
+                        log(auto and "auto retry" or "compare retry")
                         UI:scheduleIn(1, poll)
                         return "waiting"
+                    end
+                    if compare then
+                        if not same(pos, snapshot(p)) or (choice and choice.count ~= pos.doc:getPageCount()) then
+                            return "changed", "Книга или позиция изменилась. Сравните заново."
+                        end
+                        local state, msg = compareResult(ticket, candidate, choice, showChoice, p, getAnchor, setAnchor)
+                        if state == "next" then
+                            ticket.retried = false
+                            UI:scheduleIn(0.01, poll)
+                            return "waiting"
+                        end
+                        return state, msg
                     end
                     ticket.applying = true
                     return applyAuto(p, pos, candidate, getAnchor, setAnchor)
@@ -382,10 +552,10 @@ local function transfers(p, getAnchor, setAnchor)
                         elseif not wifi("changing") then
                             return "denied", "Не удалось запросить Wi-Fi."
                         end
-                    elseif auto and wifi("ready") then
+                    elseif (auto or compare) and wifi("ready") then
                         ticket.acquired = true
                     else
-                        return "offline"
+                        return "offline", "Включите Wi-Fi или Wi-Fi по требованию."
                     end
                 end
                 if not ticket.acquired or not connected() or not wifi("ready") then
@@ -395,9 +565,9 @@ local function transfers(p, getAnchor, setAnchor)
                     return "waiting"
                 end
                 if not same(pos, snapshot(p)) then return "moved", "Позиция изменилась. Синхронизация отменена." end
-                if auto then
-                    log("auto online", trigger)
-                    ticket.result, ticket.dispose = worker(p, pos.id)
+                if auto or compare then
+                    log(auto and "auto online" or "compare online", trigger or ticket.phase or "read")
+                    ticket.result, ticket.dispose = worker(p, pos.id, ticket.phase == "write" and pos or nil, compare)
                     if not ticket.result then return "unavailable" end
                     ticket.reads = 0
                     UI:scheduleIn(0.1, poll)
@@ -413,10 +583,21 @@ local function transfers(p, getAnchor, setAnchor)
             if not ok then reason, message = "error", "Ошибка синхронизации." end
             if reason == "waiting" then return end
             if job ~= ticket then return end
+            if compare and not message then
+                message = ticket.phase and "Запись не подтверждена. Сравните прогресс заново."
+                    or "Не удалось сравнить прогресс. Повторите попытку."
+            end
             finish(reason)
             if message and not auto and not sleeping() then notice(message) end
         end
         if auto then UI:scheduleIn(0.25, poll) else poll() end
+    end
+    require("dispatcher"):registerAction("go7_compare_progress", {
+        category="none", event="GoSevenCompareProgress", title="Сравнить прогресс", reader=true,
+    })
+    function p:onGoSevenCompareProgress()
+        start("compare")
+        return true
     end
     local function autoStart(trigger)
         if not job and wifi("auto_pull") then start("auto", trigger) end
@@ -424,7 +605,7 @@ local function transfers(p, getAnchor, setAnchor)
     -- Catch even a turn followed by a return to the same page before the next poll.
     local function moved(page, offset)
         if job and job.applying then return end
-        if job and job.auto and (page ~= job.pos.page or (offset and offset ~= job.pos.offset)) then
+        if job and (job.auto or job.compare) and (page ~= job.pos.page or (offset and offset ~= job.pos.offset)) then
             finish("moved")
         end
         if page and page ~= p.go7_page then
@@ -449,7 +630,11 @@ local function transfers(p, getAnchor, setAnchor)
             and (self.settings.custom_server or ""):gsub("/$", "") == host
     end
     function p:getProgress(ensure, interactive)
-        if eligible(self, interactive) and wifi("demand") then return start("pull") end
+        if eligible(self, interactive) then
+            if wifi("demand") then return start("pull") end
+            local id, reason = verifiedId(self)
+            if not id then return notice(reason) end
+        end
         return get(self, ensure, interactive)
     end
     function p:updateProgress(ensure, interactive, on_suspend)
@@ -457,6 +642,8 @@ local function transfers(p, getAnchor, setAnchor)
             local enabled = wifi("demand")
             if enabled == nil then return notice("GO7 Cover Sync недоступен. Отправка отменена.") end
             if enabled then return start("push") end
+            local id, reason = verifiedId(self)
+            if not id then return notice(reason) end
         end
         return update(self, ensure, interactive, on_suspend)
     end
@@ -489,7 +676,11 @@ local function attach(p)
         if current and current.dispose then pcall(current.dispose) end
         if current and current.borrowed then
             -- A temporary sleep connection must never be restored on wake.
-            log("sleep temporary finish", wifi("sleep_finish"))
+            local ok, finished = pcall(wifi,"sleep_finish")
+            log("sleep temporary finish", ok and finished)
+        end
+        if current and current.started then
+            log("sleep CPU release", wifi("sync_end"))
         end
     end
     local oldClose=p.onCloseDocument
@@ -518,7 +709,7 @@ local function attach(p)
         if not anchor then return log("ineligible") end
         enter()
         if not wifi("ready") then log("helper disabled, missing or Wi-Fi off") end
-        log(test and "test" or "ready",anchor.page,"v0.7")
+        log(test and "test" or "ready",anchor.page,"v0.9")
         if active and autoStart then autoStart("open") end
         if not test or not exists(testfile) or exists(testfile..".used") then return end
         if not connected() or not wifi("ready") then return log("test unavailable") end
@@ -563,12 +754,26 @@ local function attach(p)
         end
         local task = {ticks=0, waits=0, deadline=socket.gettime()+15}
         sleepJob = task
+        -- Acquire before returning to Android and before enabling the adapter.
+        -- Do not start a transfer with a missing helper or expired CPU hold.
+        task.started = wifi("sync_begin")
+        if not task.started then return endSleep("sleep CPU unavailable or disabled") end
         local function complete()
             if not task.borrowed then turnOff() end
             return endSleep()
         end
         local function step()
             if not suspended or closed or not sleeping() then return endSleep("skip changed") end
+            -- The service starts asynchronously. Never block Android's focus event.
+            if not task.held then
+                if not wifi("sync_held") then
+                    task.startPolls = (task.startPolls or 0) + 1
+                    if task.startPolls >= 20 then return endSleep("sleep CPU timeout") end
+                    return 0.1
+                end
+                task.held=true
+                log("sleep CPU acquired")
+            end
             if not task.online then
                 if task.waits >= 60 or socket.gettime() >= task.deadline then
                     return endSleep("sleep connect timeout")
@@ -596,7 +801,7 @@ local function attach(p)
             if not task.result then
                 -- Recheck the lease before each GET/PUT, not on every worker tick.
                 local check = task.borrowed and "sleep_active" or "sleeping"
-                if not connected() or not wifi(check) or not same(pos,snapshot(p)) then
+                if not connected() or not wifi("sync_held") or not wifi(check) or not same(pos,snapshot(p)) then
                     return endSleep("helper or position changed")
                 end
                 task.result, task.dispose = worker(p, pos.id, task.write and pos or nil)

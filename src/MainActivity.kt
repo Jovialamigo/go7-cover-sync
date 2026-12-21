@@ -66,7 +66,7 @@ class MainActivity : Activity() {
         }
         scroll.addView(stack)
         setContentView(scroll)
-        line("BOOX GO 7   /   KOREADER                            0.7", 12, 0, true)
+        line("BOOX GO 7   /   KOREADER                            0.9", 12, 0, true)
         line("GO7 Cover Sync", 28, 9, true)
         status = line("", 16, 6)
         rule()
@@ -144,7 +144,7 @@ class MainActivity : Activity() {
         rule()
         line("Последний цикл сна", 17, 15, true)
         history = line("", 15, 6)
-        line("Только управление Wi-Fi. Без доступа к интернету, файлам и аккаунту.", 13, 18)
+        line("При засыпании служба синхронизации удерживает процессор активным до 55 секунд. После обмена служба останавливается. Экран остаётся выключенным. Нет доступа к интернету, файлам и аккаунту.", 13, 18)
     }
 
     @Suppress("DEPRECATION")

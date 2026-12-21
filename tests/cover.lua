@@ -1,6 +1,14 @@
 -- Test the production Lua script with mock JNI, network, KOReader and server.
 local active,scheduled,register,events,mode,current,server,test,used,awake,owned,radio
 package.loaded.userpatch={registerPatchPluginFunc=function(name,f) register=f end}
+package.loaded.util={partialMD5=function(file)
+    assert(file=="mock.epub")
+    if mode=="unreadable" then error("I/O") end
+    if mode=="missing" then return nil end
+    if mode=="mismatch" or mode=="legacy mismatch" or mode=="wrong push"
+        or (mode=="replaced" and events:find("get ")) then return "another" end
+    return "id"
+end}
 package.loaded.device={model="Go7"}
 package.loaded.socket={gettime=function() return 100 end}
 package.loaded.datastorage={getPatchesDir=function() return "mock" end}
@@ -18,7 +26,9 @@ function j:callObjectMethod(obj,method,sig,...)
     assert(obj=="resolver" and method=="call" and name=="local.go7.sleepwifi" and not arg and not extras)
     if mode=="no helper" then return nil end
     local ready=mode~="disabled"
-    if op=="demand" then return {ok=mode~="legacy"} end
+    if op=="sync_begin" or op=="sync_held" then return {ok=not awake and ready} end
+    if op=="sync_end" then return {ok=true} end
+    if op=="demand" then return {ok=mode~="legacy" and mode~="legacy mismatch"} end
     if op=="borrow" then
         if mode=="denied" then return {ok=false} end
         temporary=not radio
@@ -158,6 +168,10 @@ local function run(m,localPage,remote,expected,testing)
     assert(events==expected and not owned and radio,m.." got "..events)
     print("ok",m)
 end
+run("mismatch",15,10,"")
+run("unreadable",15,10,"")
+run("missing",15,10,"")
+run("replaced",15,10,"get delay ")
 run("forward",15,10,"get put off on ")
 run("within page",10.2,10,"get put off on ")
 run("manual",14,12,"get put off on ")
@@ -203,7 +217,12 @@ local function demand(m, exp)
         end,updateProgress=function() error("unguarded push") end}
     register(p)
     p:onReaderReady()
-    if m=="gestures" then
+    if m=="filename" then p.settings.checksum_method=1 end
+    if m=="nil digest" then p.getDocumentDigest=function() return nil end end
+    if m=="legacy mismatch" or m=="wrong push" or m=="filename" or m=="nil digest" then
+        p:updateProgress(true,true)
+        p:getProgress(true,true)
+    elseif m=="gestures" then
         for _,id in ipairs({"on","toggle","off"}) do p["on"..actions["go7_wifi_"..id]](p) end
     elseif m=="no helper" or m=="advance" or m=="conflict" or m=="equal" or m=="write timeout" then
         if m~="equal" then current=11 p.ui.rolling.current_page=11 end
@@ -223,6 +242,11 @@ local function demand(m, exp)
     assert(not temporary and radio==(m=="connected") and events==exp,m..": "..events)
     print("ok demand",m)
 end
+demand("mismatch","")
+demand("legacy mismatch","")
+demand("wrong push","")
+demand("filename","")
+demand("nil digest","")
 demand("gestures","enable toggle disable ")
 demand("connected","pull ")
 demand("temporary","start pull finish ")
@@ -319,6 +343,8 @@ automatic("equal",10,10,temporaryGet)
 automatic("earlier",9,10,temporaryGet)
 automatic("own",12,10,temporaryGet)
 automatic("stale",12,10,temporaryGet)
+automatic("mismatch",12,10,"")
+automatic("replaced",12,10,temporaryGet)
 automatic("wrong",12,10,temporaryGet)
 automatic("rollback",12,10,temporaryGet)
 automatic("transition",12,12,temporaryGet)
@@ -347,6 +373,7 @@ local function sleepWifi(m, expected)
     local clock, enabled, loan, joined, attempt=0,m~="opt out",false,radio,0
     local alerts=0
     local oldCall,oldInfo,oldTime=j.callObjectMethod,package.loaded.android.getNetworkInfo,package.loaded.socket.gettime
+    local held,starts,ends=false,0,0
     local oldShow=ui.show
     G_reader_settings=nil
     package.loaded.socket.gettime=function() return 100+clock end
@@ -358,7 +385,25 @@ local function sleepWifi(m, expected)
         if op=="auto_pull" then return {ok=m=="auto interrupted" and awake and clock==0} end
         if op=="temporary" then return {ok=loan or temporary} end
         if op=="demand" then return {ok=m~="demand off"} end
+        if op=="sync_begin" then
+            if (not enabled and not radio) or m=="hold denied" then return {ok=false} end
+            if awake or held then note("bad acquire") end
+            starts=starts+1
+            held=true
+            return {ok=true}
+        end
+        if op=="sync_held" then
+            return {ok=held and m~="start timeout" and (m~="slow start" or clock>=1)
+                and (m~="expired" or not loan) and not (m=="expire before PUT" and events=="borrow get ")}
+        end
+        if op=="sync_end" then
+            if not held or loan then note("bad release") end
+            ends=ends+1
+            held=false
+            return {ok=true}
+        end
         if op=="sleep_borrow" then
+            if not held or (m=="slow start" and clock<1) then note("radio before lock") end
             attempt=attempt+1
             if not enabled or awake or loan or radio or owned or temporary or m=="denied" then return {ok=false} end
             loan,radio=true,true
@@ -412,6 +457,8 @@ local function sleepWifi(m, expected)
         end
         run[2]()
     end
+    local wanted=m~="opt out" and m~="app switch" and m~="backward" and m~="hold denied"
+    assert(not held and ends==starts and starts==(wanted and 1 or 0),m.." CPU hold mismatch")
     if m=="offline" then assert(clock>=15 and clock<15.5) end
     if m~="close" then
         awake=true
@@ -438,6 +485,7 @@ sleepWifi("backward","")
 sleepWifi("conflict",skipped)
 sleepWifi("same page conflict",skipped)
 sleepWifi("wrong",skipped)
+sleepWifi("replaced",skipped)
 sleepWifi("offline","borrow release ")
 sleepWifi("timeout jump","borrow release ")
 sleepWifi("GET failed",skipped)
@@ -458,3 +506,114 @@ sleepWifi("moved",skipped)
 sleepWifi("dropped",skipped)
 sleepWifi("resume before PUT",skipped)
 sleepWifi("auto interrupted","start finish "..sent)
+sleepWifi("hold denied","")
+sleepWifi("expired","borrow release ")
+sleepWifi("expire before PUT",skipped)
+sleepWifi("start timeout","")
+sleepWifi("slow start",sent)
+
+-- Compare is read-only until the user chooses, even with a newer server row.
+local function comparison(m, initial, action, result, wantPage, wantServer)
+    events,mode,current,server,test,used="",m,10,initial,false,false
+    active,scheduled,awake,owned,radio=false,false,true,false,m=="connected"
+    tasks,temporary,actions={},false,{}
+    local dialog,stamp,writes,last=nil,100,0,""
+    local oldGet,oldPut=client.get_progress,client.update_progress
+    local prevShow,prevClose=ui.show,ui.close
+    ui.scheduleIn=function(_,_,f) table.insert(tasks,f) end
+    ui.show=function(_,w)
+        if w.buttons then dialog=w elseif w.timeout then last=w.text end
+    end
+    ui.close=function(_,w)
+        if w==dialog then dialog=nil end
+        if w.dismiss_callback then w.dismiss_callback() end
+    end
+    package.loaded["ui/widget/buttondialog"]={new=function(_,t) return t end}
+    local explicit=false
+    package.loaded.Spore={new_from_lua=function(spec)
+        assert(spec.methods.update_progress.path=="/api/v1/progress")
+        explicit=true
+        return raw
+    end}
+    function client:get_progress(u,k,id,cb)
+        note("get")
+        if m=="no response" then return cb(false,{}) end
+        if not server then return cb(true,{}) end
+        cb(true,{document=id,progress=tostring(server),percentage=server/100,
+            timestamp=stamp,device_id="mock"})
+    end
+    function client:update_progress(u,k,id,meta,xp,pct,name,device,cb)
+        assert(explicit and not meta and xp=="10")
+        writes=writes+1
+        note("put")
+        if m~="ignored" then server=tonumber(xp) stamp=stamp+1 end
+        if m=="no ack" then return cb(false) end
+        cb(true,200,{document=id,timestamp=stamp})
+    end
+    local p={path="mock",onReaderReady=function() end,settings={username="m",userkey="m",
+        custom_server="https://sync.crosspointreader.com"},ui={document=d,rolling={current_page=10,xpointer="10"}},
+        device_id="mock",getDocumentDigest=function() return "id" end,
+        getLastProgress=function() return tostring(current) end,getLastPercent=function() return current/100 end,
+        getProgress=function() error("unexpected pull") end,updateProgress=function() error("unexpected push") end,
+        syncToProgress=function(self,xp)
+            current=(m=="rollback" and xp~="10") and 1 or tonumber(xp)
+            self.ui.rolling.current_page=math.floor(current)
+            self.ui.rolling.xpointer=tostring(current)
+            self:onPageUpdate(math.floor(current))
+        end}
+    local function drain()
+        local ticks=0
+        while #tasks>0 do
+            ticks=ticks+1 assert(ticks<180)
+            table.remove(tasks,1)()
+        end
+    end
+    register(p)
+    p:onReaderReady()
+    assert(p["on"..actions.go7_compare_progress](p))
+    drain()
+    assert(writes==0 and current==10 and not temporary)
+    if action then
+        assert(dialog and dialog.title:find("BOOX") and dialog.title:find("CrossPoint"),m.." dialog missing")
+        if initial==10 then assert(#dialog.buttons==1) end
+        if not initial then assert(#dialog.buttons==2) end
+        if initial==10.2 then assert(dialog.title:find("дальше")) end
+        if m=="remote changed" then server=15 end
+        if m=="new stamp" then stamp=101 end
+        if m=="moved" then current=11 p.ui.rolling.current_page=11 end
+        local btn=dialog.buttons[action][1]
+        if m=="suspend" then awake=false p:onSuspend() awake=true p:onResume() end
+        if m=="closed" then p:onCloseDocument() end
+        btn.callback()
+        btn.callback()
+        drain()
+    end
+    assert(not dialog and not temporary and radio==(m=="connected"))
+    assert(current==wantPage and server==wantServer and writes<=1,m.." position")
+    assert(events==result,m.." got "..events.." last "..last)
+    if m=="ignored" or m=="no ack" then assert(last:find("не подтверждена")) end
+    client.get_progress,client.update_progress=oldGet,oldPut
+    ui.show,ui.close=prevShow,prevClose
+    print("ok compare",m)
+end
+local seen="start get finish "
+local upload=seen.."start get put get finish "
+comparison("equal",10,1,seen,10,10)
+comparison("dismiss",12,3,seen,10,12)
+comparison("pull back",8,2,seen..seen,8,8)
+comparison("pull forward",14,2,seen..seen,14,14)
+comparison("same page",10.2,2,seen..seen,10.2,10.2)
+comparison("rollback",12,2,seen..seen,10,12)
+comparison("local ahead",8,1,upload,10,10)
+comparison("local behind",12,1,upload,10,10)
+comparison("empty",nil,1,upload,10,10)
+comparison("connected",12,1,"get get put get ",10,10)
+comparison("remote changed",12,1,seen..seen,10,15)
+comparison("new stamp",12,2,seen..seen,10,12)
+comparison("moved",12,1,seen,11,12)
+comparison("suspend",12,1,seen,10,12)
+comparison("closed",12,2,seen,10,12)
+comparison("no response",12,nil,seen,10,12)
+comparison("mismatch",12,nil,"",10,12)
+comparison("ignored",12,1,upload,10,12)
+comparison("no ack",12,1,seen.."start get put finish ",10,10)
