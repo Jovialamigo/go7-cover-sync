@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 1.0
+# Build and test GO7 Cover Sync 1.1
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -30,6 +30,14 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 ```
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
+
+## Release 1.1
+
+The Lua file includes the manual EPUB Guard 3.1 checks, with a shared resolver and post-navigation verification. The signed 1.1 APK updates the version label and Android version code (11). It keeps the behavior, permissions and target SDK 28 of 1.0. Users with companion 0.8–1.0 can keep it when upgrading the Lua patch. Run both Lua suites from the repository root. The guard suite exercises the embedded patch without loading any other user patch.
+
+On BOOX Go 7 with the 0.9 companion, cold-open and wake checks skipped identical positions. Manual pull and comparison both restored the exact earlier location. Two different addresses on the same page remained distinct. Dismissing comparison preserved both positions. An ordinary push skipped a duplicate and blocked a conflict. With Wi-Fi initially off, Android sleep triggered one forward upload, then released the CPU hold and temporary connection. Explicit comparison restored the starting XPointer on the server. Both real writes were independently verified through GET. Live writes change the server timestamp and attribution. Use a test book or obtain permission first.
+
+The Lua suites also ran in isolated environments on BOOX with simulated requests. Separate read-only checks used the actual open EPUB and simulated server responses. An impossible address and an implausible first page were rejected, a damaged paragraph offset requested confirmation and an exact match stayed put.
 
 ## Release 1.0
 

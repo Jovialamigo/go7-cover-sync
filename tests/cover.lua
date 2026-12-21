@@ -77,11 +77,30 @@ function j:callBooleanMethod(obj,m)
 end
 package.loaded.android={jni={context=function(_,_,fn) return fn(j) end},app={activity={sdkVersion=33}},
     getNetworkInfo=function() return (mode=="offline" or not radio) and "0" or "1","1" end}
+-- Two malformed addresses resolve to the same parent. Keep their wire
+-- addresses distinct when rechecking the user's choice.
+local block="/body/DocFragment[2]/body/p[1]"
+local heading="/body/DocFragment[2]/body/h1[1]/text()[1]."
+local function wire(value)
+    if mode=="block" or mode=="block changed" then return block.."/text().999" end
+    if mode=="heading" then return heading.."999" end
+    if mode=="bad address" then return "/body/unknown" end
+    return tostring(value)
+end
+local function number(xp)
+    if xp==block or xp=="/body/DocFragment[2]/body/h1[1]" or xp==heading.."0" then return 12 end
+    return tonumber(xp)
+end
+local function pointer(value)
+    if value==12 and (mode=="block" or mode=="block changed") then return block end
+    if value==12 and mode=="heading" then return heading.."0" end
+    return tostring(value)
+end
 local d={file="mock.epub",getCurrentPage=function() return math.floor(current) end,
-    isXPointerInDocument=function(_,xp) return tonumber(xp)~=nil end,
+    isXPointerInDocument=function(_,xp) return number(xp)~=nil end,
     getPageCount=function() return 100 end,
-    compareXPointers=function(_,a,b) return tonumber(a)<tonumber(b) and 1 or -1 end,
-    getPageFromXPointer=function(_,xp) return math.floor(tonumber(xp)) end}
+    compareXPointers=function(_,a,b) return number(a)<number(b) and 1 or -1 end,
+    getPageFromXPointer=function(_,xp) return math.floor(number(xp)) end}
 local net={block_timeout=2,total_timeout=5}
 function net:set_timeout(b,t) self.block_timeout,self.total_timeout=b,t end
 package.loaded.socketutil=net
@@ -107,7 +126,7 @@ function client:get_progress(u,k,id,cb)
     if not ok and (mode=="temporary timeout" or mode=="read timeout") then return cb(false,nil) end
     assert(ok and response==200)
     if mode=="wake GET" then awake=true end
-    cb(mode~="GET failed",{document=mode=="wrong" and "other" or id,progress=tostring(server),percentage=server/100,timestamp=2,device_id="mock"})
+    cb(mode~="GET failed",{document=mode=="wrong" and "other" or id,progress=wire(server),percentage=server/100,timestamp=2,device_id="mock"})
 end
 function client:update_progress(u,k,id,meta,xp,pct,name,device,cb)
     note("put")
@@ -149,7 +168,7 @@ local function run(m,localPage,remote,expected,testing)
     local p={path="mock",onReaderReady=function() end,settings={auto_sync=m=="auto",username="mock",userkey="mock",
         custom_server="https://sync.crosspointreader.com"},ui={document=d,rolling={current_page=10}},
         device_id="mock",getDocumentDigest=function() return "id" end,
-        getLastProgress=function() return tostring(current) end,getLastPercent=function() return current/100 end,
+        getLastProgress=function() return pointer(current) end,getLastPercent=function() return current/100 end,
         syncToProgress=function(self,xp) current=tonumber(xp) self.ui.rolling.current_page=current end}
     register(p)
     p:onReaderReady()
@@ -212,7 +231,7 @@ local function demand(m, exp)
     local p={path="mock",onReaderReady=function() end,settings={username="m",userkey="m",
         custom_server="https://sync.crosspointreader.com"},ui={document=d,rolling={current_page=10}},
         device_id="mock",getDocumentDigest=function() return "id" end,
-        getLastProgress=function() return tostring(current) end,getLastPercent=function() return current/100 end,
+        getLastProgress=function() return pointer(current) end,getLastPercent=function() return current/100 end,
         _epub_pull_guard=m~="no guard",getProgress=function(_,ensure,interactive)
             if m=="legacy" then assert(ensure) note("original") return end
             assert(not ensure and interactive)
@@ -310,12 +329,12 @@ local function automatic(m, target, expected, trace, opening)
     local p={path="mock",onReaderReady=function() end,settings={username="m",userkey="m",
         custom_server="https://sync.crosspointreader.com"},ui={document=d,rolling={current_page=10,xpointer="10"}},
         device_id=m=="own" and "mock" or "reader",getDocumentDigest=function() return "id" end,
-        getLastProgress=function() return tostring(current) end,getLastPercent=function() return current/100 end,
+        getLastProgress=function() return pointer(current) end,getLastPercent=function() return current/100 end,
         getProgress=function() error("automatic pull must be silent") end,
         updateProgress=function() error("unexpected push") end,
         syncToProgress=function(self,xp)
-            current=m=="rollback" and xp~="10" and 1 or tonumber(xp)
-            self.ui.rolling.xpointer=tostring(current)
+            current=m=="rollback" and xp~="10" and 1 or number(xp)
+            self.ui.rolling.xpointer=pointer(current)
             self.ui.rolling.current_page=math.floor(current)
             self:onPageUpdate(math.floor(current))
         end}
@@ -351,6 +370,9 @@ local function automatic(m, target, expected, trace, opening)
 end
 local temporaryGet="start get finish "
 automatic("opt out",12,10,"")
+automatic("block",12,10,temporaryGet)
+automatic("bad address",12,10,temporaryGet)
+automatic("heading",12,12,temporaryGet)
 automatic("open",12,12,temporaryGet)
 automatic("wake",12,12,temporaryGet,"wake")
 automatic("resume",12,10,"","resume")
@@ -443,7 +465,7 @@ local function sleepWifi(m, expected)
     local p={path="mock",onReaderReady=function() end,settings={username="m",userkey="m",
         custom_server="https://sync.crosspointreader.com"},ui={document=d,rolling={current_page=10,xpointer="10"}},
         device_id="reader",getDocumentDigest=function() return "id" end,
-        getLastProgress=function() return tostring(current) end,getLastPercent=function() return current/100 end,
+        getLastProgress=function() return pointer(current) end,getLastPercent=function() return current/100 end,
         getProgress=function() error("unexpected pull") end,updateProgress=function() error("unexpected push") end}
     register(p)
     p:onReaderReady()
@@ -567,7 +589,7 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
         note("get")
         if m=="no response" then return cb(false,{}) end
         if not server then return cb(true,{}) end
-        cb(true,{document=id,progress=tostring(server),percentage=server/100,
+        cb(true,{document=id,progress=(m=="block changed" and dialog==nil and events:find("finish") and block.."/text().998" or wire(server)),percentage=server/100,
             timestamp=stamp,device_id=m=="other reader" and "reader" or "mock",
             device=m=="missing source" and "" or m=="long source" and string.rep("x",130)
                 or source})
@@ -583,18 +605,18 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
     local p={path="mock",onReaderReady=function() end,settings={username="m",userkey="m",
         custom_server="https://sync.crosspointreader.com"},ui={document=d,rolling={current_page=10,xpointer="10"}},
         device_id="mock",getDocumentDigest=function() return "id" end,
-        getLastProgress=function() return tostring(current) end,getLastPercent=function() return current/100 end,
+        getLastProgress=function() return pointer(current) end,getLastPercent=function() return current/100 end,
         getProgress=function() error("unexpected pull") end,updateProgress=function() error("unexpected push") end,
         syncToProgress=function(self,xp)
-            current=(m=="rollback" and xp~="10") and 1 or tonumber(xp)
+            current=(m=="rollback" and xp~="10") and 1 or number(xp)
             self.ui.rolling.current_page=math.floor(current)
-            self.ui.rolling.xpointer=tostring(current)
+            self.ui.rolling.xpointer=pointer(current)
             self:onPageUpdate(math.floor(current))
         end}
     p.ui.toc={getTocTitleByPage=function(_,xp)
         if m=="missing toc" then error("no TOC") end
         if m=="page fallback" and type(xp)=="string" then return "" end
-        return tonumber(xp) > 10 and "Second\nchapter" or "First"
+        return number(xp) > 10 and "Second\nchapter" or "First"
     end}
     local function drain()
         local ticks=0
@@ -631,7 +653,14 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
             assert(dialog.buttons[1][1].text:find("Отправить локальный прогресс"))
         else
             assert(dialog.title=="Прогресс найден!" and #dialog.buttons==3)
-            assert(dialog.buttons[1][1].text:find("Применить удалённый прогресс"))
+            if m=="block" or m=="block changed" then
+                assert(dialog.buttons[1][1].text:find("Открыть начало блока на стр. 12"))
+                assert(text:find("Точное смещение недоступно"))
+            elseif m=="first" then
+                assert(dialog.buttons[1][1].text:find("Открыть страницу 1"))
+            else
+                assert(dialog.buttons[1][1].text:find("Применить удалённый прогресс"))
+            end
             assert(dialog.buttons[2][1].text:find("Отправить локальный прогресс"))
             assert(dialog.buttons[3][1].text=="Отмена")
             assert(advanced:find("Страница "..math.floor(math.max(initial,10)).." из 100"))
@@ -688,3 +717,8 @@ comparison("missing source",12,3,seen,10,12)
 comparison("long source",12,3,seen,10,12)
 comparison("changed source",12,2,seen..seen,10,12)
 comparison("other reader",12,1,seen..seen,12,12)
+comparison("block",12,1,seen..seen,12,12)
+comparison("block changed",12,1,seen..seen,10,12)
+comparison("heading",12,1,seen..seen,12,12)
+comparison("bad address",12,nil,seen,10,12)
+comparison("first",1,1,seen..seen,1,1)

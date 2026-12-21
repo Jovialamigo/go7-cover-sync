@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- GO7 Cover Sync 1.0 (experimental). KOReader Android / EPUB / CrossPoint.
+-- Includes EPUB Guard 3.1, derived from KOReader contributors' plugins/kosync.koplugin/main.lua.
+-- GO7 Cover Sync 1.1 (experimental). KOReader Android / EPUB / CrossPoint.
 -- Requires local.go7.sleepwifi 0.8+ and native Wi-Fi off on sleep. Keep KOReader auto-sync off.
 local ok, android = pcall(require, "android")
 if not ok or android.app.activity.sdkVersion < 29 then return end
@@ -84,11 +85,52 @@ local function wifi(operation)
     end)
 end
 
-local function locate(d,xp)
-    if type(xp)~="string" or #xp==0 or #xp>4096 or not d:isXPointerInDocument(xp) then return end
-    local n=d:getPageFromXPointer(xp)
-    if n and n>=1 and n<=d:getPageCount() then return n end
+-- Page 1 is also the engine's result for a nonexistent XPointer.
+local function locate(doc, xp, scroll)
+    if type(xp) ~= "string" or xp == "" or #xp > 4096 then return end
+    if not doc:isXPointerInDocument(xp) then return end
+    local page = doc:getPageFromXPointer(xp)
+    if not page or page < 1 or page > doc:getPageCount() then return end
+    if scroll and page > 1 and (doc:getPosFromXPointer(xp) or 0) <= 0 then return end
+    return page
 end
+
+-- A CrossPoint character offset can count whitespace collapsed by CRE.
+-- Retain the fragment, ancestors, heading and text-node index. Never
+-- walk up to the chapter or infer a page from percentage alone.
+local function resolve(doc, xp, scroll)
+    local page = locate(doc, xp, scroll)
+    if page then return xp, page, "exact" end
+    if type(xp) ~= "string" or #xp > 4096 then return end
+    local node = xp:match("^(.*/text%(%)[%[%]%d]*)%.%d+$")
+    if not node then return end
+    local block = node:match("^(.*)/text%(")
+    local tag = block and (block:match("/([%w]+)%[%d+%]$") or block:match("/([%w]+)$"))
+    if not tag then return end
+    local start = node..".0"
+    local first = locate(doc, start, scroll)
+    local parent = locate(doc, block, scroll)
+    if tag:match("^h[1-6]$") and first and first == parent and first > 1 then
+        return start, first, "heading"
+    end
+    if (tag == "p" or tag == "li" or tag:match("^h[1-6]$")) and parent and parent > 1 then
+        return block, parent, "block"
+    end
+end
+
+-- Keep the original CrossPoint address for conflict checks. A recovered
+-- paragraph is a suggested destination, never proof of an exact match.
+local function resolveRemote(p, doc, r)
+    local scroll = p.view and p.view.view_mode == "scroll"
+    local xp, page, kind = resolve(doc, r.xp, scroll)
+    local count = doc:getPageCount()
+    if not page or (page == 1 and r.pct * count > 1.5) then return false end
+    r.raw, r.xp, r.page, r.kind = r.xp, xp, page, kind
+    r.confirm = kind == "block" or (page == 1 and p.ui.rolling.current_page ~= 1)
+        or (kind == "heading" and math.abs(page/count - r.pct) > 0.05)
+    return true
+end
+
 -- KOReader can reuse a stale partial_md5_checksum from the sidecar.
 -- Check the actual file again at transfer boundaries. Never repair on the fly.
 local function verifiedId(p)
@@ -116,9 +158,10 @@ end
 local function same(a,b)
     return a and b and a.doc==b.doc and a.id==b.id and a.xp==b.xp and a.page==b.page
 end
-local function client(p, explicit)
+local function client(p, explicit, manual)
     local c=require("KOSyncClient"):new{custom_url=host,service_spec=p.path.."/api.json"}
     -- Only this instance uses the longer timeout. Keep KOSync defaults intact.
+    if manual and UI.looper then return c end
     local raw=c.client
     -- The normal KOSync endpoint may silently ignore a deliberate rewind.
     -- Only a user-confirmed BOOX choice uses CrossPoint's explicit edit API.
@@ -137,7 +180,7 @@ local function client(p, explicit)
     function adapter:enable(...) return raw:enable(...) end
     local function request(method,verb,payload)
         local b,t=net.block_timeout,net.total_timeout
-        net:set_timeout(6,9)
+        net:set_timeout(manual and 15 or 6, manual and 20 or 9)
         local ok,response=pcall(method,raw,payload)
         net:set_timeout(b,t)
         if not ok then
@@ -287,30 +330,183 @@ local function watermark(id, stamp)
     return old
 end
 
-local function applyPosition(p, pos, r, getAnchor, setAnchor)
-    local previous = getAnchor()
-    local ok, now = pcall(function()
-        p:syncToProgress(r.xp)
-        return snapshot(p)
+local function guardLog(line, reset)
+    pcall(function()
+        local f = io.open(dir.."kosync-position.txt", reset and "w" or "a")
+        if f then
+            if not reset and (f:seek("end") or 0) > 65536 then
+                f:close()
+                f = assert(io.open(dir.."kosync-position.txt", "w"))
+            end
+            f:write(os.date("%Y-%m-%d %H:%M:%S "), line, "\n")
+            f:close()
+        end
     end)
-    if not ok or not same(now, r) then
-        if p.ui.document == pos.doc then pcall(p.syncToProgress, p, pos.xp) end
-        setAnchor(previous)
+end
+
+local function message(text)
+    UI:show(require("ui/widget/infomessage"):new{ text = text, timeout = 4 })
+end
+
+-- A page notification produced by a sync or rollback is not a local turn.
+local function navigate(p, xp, page)
+    p.go7_applying = true
+    local ok = pcall(function()
+        if xp then p:syncToProgress(xp)
+        else p.ui:handleEvent(require("ui/event"):new("GotoPage", page)) end
+    end)
+    p.go7_applying = nil
+    p.go7_page = p.ui.rolling.current_page
+    return ok
+end
+
+-- Every download goes through the same engine checks. Manual KOSync
+-- also supports scroll and two-page layouts and may finish asynchronously.
+local function moveGuarded(p, doc, r, active, quiet, strict)
+    local rolling = p.ui.rolling
+    local before, saved = rolling.current_page, rolling.xpointer
+    local scroll = p.view and p.view.view_mode == "scroll"
+    local count = doc:getPageCount()
+    local previous = p.go7_anchor
+    local function valid()
+        return active() and doc:getPageCount() == count
+    end
+    local function rollback(text)
+        if not valid() then return end
+        if locate(doc, saved, scroll) == before then navigate(p, saved)
+        elseif before then navigate(p, nil, before) end
+        p.go7_anchor = previous
+        guardLog("rollback="..tostring(rolling.current_page))
+        if not quiet then message(text) end
+    end
+    if not valid() or locate(doc, r.xp, scroll) ~= r.page then return false end
+    local ok = navigate(p, r.xp)
+    if not valid() then return false end
+    local spread = not scroll and doc.getVisiblePageCount and doc:getVisiblePageCount() > 1
+    local function matches(n)
+        return n == r.page or (spread and n == r.page - 1 and n > 1)
+    end
+    guardLog("immediate="..tostring(rolling.current_page).." engine="..tostring(doc:getCurrentPage()))
+    local now = strict and snapshot(p)
+    if not ok or not matches(rolling.current_page) or not matches(doc:getCurrentPage())
+        or (strict and not same(now, r)) then
+        rollback("Переход не подтверждён. Проверьте текущую страницу.")
         return false
     end
-    setAnchor(now)
-    watermark(pos.id, r.stamp)
+    UI:scheduleIn(1.5, function()
+        if not valid() or rolling.xpointer ~= r.xp then return end
+        guardLog("after="..tostring(rolling.current_page).." engine="..tostring(doc:getCurrentPage()))
+        if r.page > 1 and (rolling.current_page == 1 or doc:getCurrentPage() == 1) then
+            if before and before > 1 then rollback("Не удалось удержать позицию в книге.") end
+            return
+        end
+        if r.id and r.stamp and r.kind == "exact" then watermark(r.id, r.stamp) end
+    end)
     return true
 end
 
-local function applyAuto(p, pos, r, getAnchor, setAnchor)
+local function installGuard(plugin)
+    local original = plugin.getProgress
+    if plugin._epub_pull_guard or not original or not plugin.syncToProgress then return end
+    plugin._epub_pull_guard = true
+    guardLog("GO7 1.1 attached")
+    function plugin:getProgress(ensure, interactive)
+        local doc = self.ui and self.ui.document
+        if not interactive or not doc or not doc.file or not doc.file:lower():match("%.epub$")
+            or (doc.info and doc.info.has_pages) or not self.settings.username or not self.settings.userkey
+            or (self.settings.custom_server or ""):gsub("/$", "") ~= "https://sync.crosspointreader.com" then
+            return original(self, ensure, interactive)
+        end
+        if not self.ui.rolling or not doc.isXPointerInDocument or not doc.getCurrentPage then
+            return message("Не удалось проверить позицию EPUB.")
+        end
+        local id = {}
+        self.go7_pull = id
+        local xp, page = self.ui.rolling.xpointer, self.ui.rolling.current_page
+        local function active() return self.go7_pull == id and not self.go7_closed and self.ui.document == doc end
+        local function unchanged()
+            return active() and self.ui.rolling.xpointer == xp and self.ui.rolling.current_page == page
+        end
+        guardLog("GO7 1.1 manual pull", true)
+        if ensure and require("ui/network/manager"):willRerunWhenOnline(function()
+            if unchanged() then self:getProgress(true, true) end
+        end) then return end
+        local function receive(ok, body)
+            if not unchanged() then return guardLog("ignored stale response") end
+            if not ok or type(body) ~= "table" then
+                guardLog("request failed")
+                return message("Не удалось загрузить прогресс. Позиция сохранена.")
+            end
+            local pct = tonumber(body.percentage)
+            if not pct or not (pct >= 0 and pct <= 1) then
+                guardLog("missing percentage")
+                return message("Нет прогресса для этой книги.")
+            end
+            if body.device == Device.model and body.device_id == self.device_id then
+                guardLog("latest=this device")
+                return message("Последняя позиция с этого устройства.")
+            end
+            local digest = self:getDocumentDigest()
+            if body.document and body.document ~= digest then return message("Книга на сервере не совпадает.") end
+            local r = {xp=body.progress, pct=pct, stamp=tonumber(body.timestamp), id=digest}
+            local function apply()
+                local valid = resolveRemote(self, doc, r)
+                guardLog(string.format("before=%s pages=%d server_pct=%.5f target=%s kind=%s",
+                    tostring(page), doc:getPageCount(), pct*100, tostring(r.page), r.kind or "invalid"))
+                if not valid then
+                    return message("Адрес в EPUB не найден или противоречит прогрессу. Позиция сохранена.")
+                end
+                if r.page == page and r.xp == xp and doc:getCurrentPage() == page then
+                    return guardLog("already on target")
+                end
+                local count = doc:getPageCount()
+                local function move()
+                    if unchanged() and doc:getPageCount() == count then
+                        moveGuarded(self, doc, r, active, false, false)
+                    end
+                end
+                if r.confirm then
+                    guardLog("confirmation required")
+                    return UI:show(require("ui/widget/confirmbox"):new{
+                        text = r.page == 1 and "Устройство передало начало книги. Открыть страницу 1?"
+                            or ("Точное смещение недоступно. Открыть начало блока на стр. "..r.page.."?"),
+                        cancel_text = "Остаться", ok_text = "Открыть", ok_callback = move,
+                    })
+                end
+                move()
+            end
+            if not pcall(apply) then
+                guardLog("position processing error")
+                message("Не удалось обработать позицию EPUB.")
+            end
+        end
+        self.pull_timestamp = UI:getElapsedTimeSinceBoot()
+        local function request()
+            client(self, false, true):get_progress(self.settings.username, self.settings.userkey,
+                self:getDocumentDigest(), receive)
+        end
+        if not pcall(request) then receive(false) end
+    end
+end
+
+local function applyPosition(p, pos, r)
+    local id = {}
+    p.go7_pull = id
+    local function active()
+        return p.go7_pull == id and p.ui.document == pos.doc and not p.go7_closed
+    end
+    return moveGuarded(p, pos.doc, r, active, true, true)
+end
+
+local function applyAuto(p, pos, r)
     if not r then return "unavailable" end
     local d = pos.doc
-    local page = locate(d, r.xp)
-    if not page or (page == 1 and r.pct*d:getPageCount() > 1.5) then return "invalid" end
+    if not resolveRemote(p, d, r) then return "invalid" end
+    if r.confirm then return "confirmation required" end
+    local page = r.page
     if not same(pos, snapshot(p)) then return "cancel" end
-    if page == pos.page and r.xp == pos.xp then
-        setAnchor(pos)
+    if r.kind == "exact" and page == pos.page and r.xp == pos.xp then
+        p.go7_anchor = pos
         watermark(pos.id, r.stamp)
         return "equal"
     end
@@ -320,7 +516,7 @@ local function applyAuto(p, pos, r, getAnchor, setAnchor)
     if p.ui.rolling.xpointer ~= pos.xp or sleeping()
         or not wifi("auto_pull") then return "cancel" end
     r.doc, r.id, r.page = d, pos.id, page
-    if not applyPosition(p, pos, r, getAnchor, setAnchor) then return "rollback" end
+    if not applyPosition(p, pos, r) then return "rollback" end
     log("auto applied", pos.page, page)
     return "advanced"
 end
@@ -353,7 +549,7 @@ local function comparisonDialog(p, pos, remote, choose, dismiss)
     local Text = require("ui/widget/textwidget")
     local Span = require("ui/widget/verticalspan")
     local Line = require("ui/widget/linewidget")
-    local equal = same(pos, remote)
+    local equal = remote.kind == "exact" and same(pos, remote)
     local title = equal and "Позиции совпадают" or remote.empty and "Нет прогресса на сервере"
         or "Прогресс найден!"
     local buttons = {}
@@ -364,7 +560,14 @@ local function comparisonDialog(p, pos, remote, choose, dismiss)
         }}
     end
     if not equal then
-        if not remote.empty then button("↓  Применить удалённый прогресс", "server") end
+        if not remote.empty then
+            local caption = "↓  Применить удалённый прогресс"
+            if remote.confirm then
+                caption = remote.page == 1 and "↓  Открыть страницу 1"
+                    or ("↓  Открыть начало блока на стр. "..remote.page)
+            end
+            button(caption, "server")
+        end
         button("↑  Отправить локальный прогресс", "local")
     end
     button(equal and "Закрыть" or "Отмена")
@@ -399,20 +602,21 @@ local function comparisonDialog(p, pos, remote, choose, dismiss)
     end
     if not remote.empty then
         section("Удалённый прогресс", remote, order == 1)
+        if remote.kind ~= "exact" then line("Точное смещение недоступно. Показано начало блока.", 17) end
         local source = cleanLabel(remote.device)
         if remote.own and (not source or source:lower():gsub(" ", "") == "go7") then source="BOOX Go 7" end
         line((source or "Источник не указан").."  ·  "..updatedAt(remote.stamp), 18)
     end
     section("Локальный прогресс", pos, order == -1)
     line("BOOX Go 7", 18)
-    if not equal and remote.page == pos.page then
+    if remote.kind == "exact" and not equal and remote.page == pos.page then
         line("На этой странице выбраны разные места", 18)
     end
     dialog:addWidget(body)
     return dialog
 end
 
-local function compareResult(t, r, choice, showChoice, p, getAnchor, setAnchor)
+local function compareResult(t, r, choice, showChoice, p)
     local pos = t.pos
     local unconfirmed = "Запись не подтверждена. Сравните прогресс заново."
     if t.phase == "write" then
@@ -424,40 +628,38 @@ local function compareResult(t, r, choice, showChoice, p, getAnchor, setAnchor)
         return "read failed", t.phase and unconfirmed or "Не удалось получить позицию CrossPoint."
     end
     if not r.empty then
-        r.doc, r.id, r.page = pos.doc, pos.id, locate(pos.doc, r.xp)
-        if not r.page or (r.page == 1 and r.pct*pos.doc:getPageCount() > 1.5)
-            or (p.view and p.view.view_mode == "scroll" and r.page > 1
-                and (pos.doc:getPosFromXPointer(r.xp) or 0) <= 0) then
+        r.doc, r.id = pos.doc, pos.id
+        if not resolveRemote(p, pos.doc, r) then
             return "invalid", "Не удалось найти позицию сервера в этом EPUB."
         end
     end
     if t.phase == "verify" then
-        if not same(pos, r) or not r.own or r.stamp ~= t.ack then return "unconfirmed", unconfirmed end
-        setAnchor(pos)
+        if r.kind ~= "exact" or not same(pos, r) or not r.own or r.stamp ~= t.ack then return "unconfirmed", unconfirmed end
+        p.go7_anchor = pos
         watermark(pos.id, r.stamp)
         return "confirmed", "Позиция BOOX сохранена на сервере."
     end
     if not choice then return showChoice(r) end
     local old = choice.remote
-    if not (old.empty and r.empty) and not (same(old, r) and old.stamp == r.stamp
+    if not (old.empty and r.empty) and not (same(old, r) and old.raw == r.raw and old.stamp == r.stamp
         and old.pct == r.pct and old.own == r.own and old.device == r.device) then
         return "conflict", "Позиция на сервере изменилась. Сравните заново."
     end
     if choice.side == "server" and not r.empty then
         t.applying = true
-        if applyPosition(p, pos, r, getAnchor, setAnchor) then
+        if applyPosition(p, pos, r) then
             return "applied", "Открыта позиция CrossPoint."
         end
         return "rollback", "Переход не подтверждён. Проверьте страницу."
     end
-    if choice.side ~= "local" or same(pos, r) then return "cancel", "Изменений нет." end
+    if choice.side ~= "local" or (r.kind == "exact" and same(pos, r)) then return "cancel", "Изменений нет." end
     t.phase = "write"
     return "next"
 end
 
 -- Installed at ReaderReady, after the EPUB guard has wrapped getProgress.
 -- Only this KOReader's synchronous (non-Turbo) KOSync path is eligible.
-local function transfers(p, getAnchor, setAnchor)
+local function transfers(p)
     local job
     local get, update = p.getProgress, p.updateProgress
     local function release(ticket)
@@ -488,18 +690,18 @@ local function transfers(p, getAnchor, setAnchor)
             return "Отправка отменена."
         end
         if same(remote, pos) then
-            setAnchor(pos)
+            p.go7_anchor = pos
             log("manual already synced")
             return "Позиции совпадают."
         end
-        if not same(remote, getAnchor()) or pos.doc:compareXPointers(remote.xp, pos.xp) ~= 1 then
+        if not same(remote, p.go7_anchor) or pos.doc:compareXPointers(remote.xp, pos.xp) ~= 1 then
             log("manual conflict")
             return "Позиции расходятся. Прогресс на сервере сохранён."
         end
         if not wifi("demand") or not wifi("ready") then return "Отправка отменена." end
         local stamp = push(p, pos)
         if not stamp then return "Нет подтверждения. Сверьте прогресс перед повтором." end
-        setAnchor(pos)
+        p.go7_anchor = pos
         watermark(pos.id, stamp)
         return "Прогресс отправлен."
     end
@@ -517,7 +719,7 @@ local function transfers(p, getAnchor, setAnchor)
             return
         end
         if kind == "pull" and not p._epub_pull_guard then
-            return notice("Для загрузки нужен патч защиты позиции EPUB.")
+            return notice("Не удалось включить защиту позиции EPUB.")
         end
         local compare = kind == "compare"
         if choice and (not same(choice.pos, pos) or choice.count ~= pos.doc:getPageCount()) then
@@ -583,7 +785,7 @@ local function transfers(p, getAnchor, setAnchor)
                         if not same(pos, snapshot(p)) or (choice and choice.count ~= pos.doc:getPageCount()) then
                             return "changed", "Книга или позиция изменилась. Сравните заново."
                         end
-                        local state, msg = compareResult(ticket, candidate, choice, showChoice, p, getAnchor, setAnchor)
+                        local state, msg = compareResult(ticket, candidate, choice, showChoice, p)
                         if state == "next" then
                             ticket.retried = false
                             UI:scheduleIn(0.01, poll)
@@ -592,7 +794,7 @@ local function transfers(p, getAnchor, setAnchor)
                         return state, msg
                     end
                     ticket.applying = true
-                    return applyAuto(p, pos, candidate, getAnchor, setAnchor)
+                    return applyAuto(p, pos, candidate)
                 end
                 local changing = wifi("changing")
                 if not changing and not ticket.acquired then
@@ -654,7 +856,7 @@ local function transfers(p, getAnchor, setAnchor)
     end
     -- Catch even a turn followed by a return to the same page before the next poll.
     local function moved(page, offset)
-        if job and job.applying then return end
+        if p.go7_applying or (job and job.applying) then return end
         if job and (job.auto or job.compare) and (page ~= job.pos.page or (offset and offset ~= job.pos.offset)) then
             finish("moved")
         end
@@ -704,14 +906,14 @@ local function attach(p)
     if p.settings.auto_sync or UI.looper or p.onSuspend or p.onResume then return end
     if exists(dir.."2-go7-sleep-sync.lua") then return log("old sleep patch present") end
     local test=exists(testfile) or exists(testfile..".used")
-    local anchor,armed,verify,suspended,pending
+    local armed,verify,suspended,pending
     local active,closed=false,false
     local cancel, autoStart
     if not test and p.getProgress and p.updateProgress then
-        cancel, autoStart = transfers(p, function() return anchor end, function(pos) anchor = pos end)
+        cancel, autoStart = transfers(p)
     end
     local function enter()
-        if closed or not anchor or p.settings.auto_sync or sleeping() then return end
+        if closed or not p.go7_anchor or p.settings.auto_sync or sleeping() then return end
         active=wifi("enter")
         log("enter",active)
     end
@@ -736,6 +938,7 @@ local function attach(p)
     local oldClose=p.onCloseDocument
     p.onCloseDocument=function(self,...)
         closed=true
+        self.go7_closed=true
         stopSleep()
         if cancel then cancel('close') end
         safe(leave)()
@@ -755,16 +958,16 @@ local function attach(p)
     end
     local function prepare()
         restore()
-        anchor=snapshot(p)
-        if not anchor then return log("ineligible") end
+        p.go7_anchor=snapshot(p)
+        if not p.go7_anchor then return log("ineligible") end
         enter()
         if not wifi("ready") then log("helper disabled, missing or Wi-Fi off") end
-        log(test and "test" or "ready",anchor.page,"v1.0")
+        log(test and "test" or "ready",p.go7_anchor.page,"v1.1")
         if active and autoStart then autoStart("open") end
         if not test or not exists(testfile) or exists(testfile..".used") then return end
         if not connected() or not wifi("ready") then return log("test unavailable") end
-        local r=read(p,anchor)
-        if not same(anchor,r) or math.abs(anchor.pct-r.pct)>=0.01 then return log("test blocked") end
+        local r=read(p,p.go7_anchor)
+        if not same(p.go7_anchor,r) or math.abs(p.go7_anchor.pct-r.pct)>=0.01 then return log("test blocked") end
         armed=socket.gettime()+240
         log("READY")
     end
@@ -777,7 +980,7 @@ local function attach(p)
             local result=original(self,xp,...)
             safe(function()
                 local now=snapshot(self)
-                if now and now.xp==xp then anchor=now end
+                if now and now.xp==xp then p.go7_anchor=now end
             end)()
             return result
         end
@@ -792,14 +995,14 @@ local function attach(p)
     end
     local function sync(releasing)
         local pos=snapshot(p)
-        if not pos or not anchor or anchor.id~=pos.id or anchor.doc~=pos.doc then return endSleep() end
+        if not pos or not p.go7_anchor or p.go7_anchor.id~=pos.id or p.go7_anchor.doc~=pos.doc then return endSleep() end
         log("Suspend",pos.page)
         if test then
             if not connected() then return endSleep("offline") end
-            if not armed or socket.gettime()>armed or not same(anchor,pos) or exists(testfile..".used")
+            if not armed or socket.gettime()>armed or not same(p.go7_anchor,pos) or exists(testfile..".used")
                 or not os.rename(testfile,testfile..".used") then return endSleep("test not armed") end
             armed=nil
-        elseif pos.xp~=anchor.xp and pos.doc:compareXPointers(anchor.xp,pos.xp)~=1 then
+        elseif pos.xp~=p.go7_anchor.xp and pos.doc:compareXPointers(p.go7_anchor.xp,pos.xp)~=1 then
             return endSleep("skip backward")
         end
         local task = {ticks=0, waits=0, deadline=socket.gettime()+15}
@@ -868,7 +1071,7 @@ local function attach(p)
             task.result, task.dispose = nil, nil
             if task.write then
                 if not r or not r.ack then return endSleep("unconfirmed") end
-                anchor=pos
+                p.go7_anchor=pos
                 if test then verify=r.ack else watermark(pos.id,r.ack) end
                 return complete()
             end
@@ -882,11 +1085,11 @@ local function attach(p)
             if not r.page then return endSleep("invalid address") end
             log("GET",pos.page,r.page,"exact",same(pos,r),"own",r.own,"ts",r.stamp)
             if not test and same(pos,r) then
-                anchor=pos
+                p.go7_anchor=pos
                 log("already synced")
                 return complete()
             end
-            if not same(anchor,r) or (test and (not same(pos,r)
+            if not same(p.go7_anchor,r) or (test and (not same(pos,r)
                 or math.abs(pos.pct-r.pct)>=0.01)) then return endSleep("skip conflict") end
             -- Only one PUT, after checking the session, position and radio again.
             task.write=true
@@ -940,6 +1143,7 @@ end
 require("userpatch").registerPatchPluginFunc("kosync",function(plugin)
     if plugin.go7_cover_loaded then return end
     plugin.go7_cover_loaded=true
+    installGuard(plugin)
     local ready=plugin.onReaderReady
     function plugin:onReaderReady(...)
         ready(self,...)

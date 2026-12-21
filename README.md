@@ -1,10 +1,16 @@
-# GO7 Cover Sync 1.0
+# GO7 Cover Sync 1.1
 
 [Инструкция на русском](README.ru.md) · [Build and test](BUILD.md)
 
-[APK 1.0](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.0/GO7-CoverSync.apk) · [Lua 1.0](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.0/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.0/SHA256SUMS)
+[APK 1.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.1/GO7-CoverSync.apk) · [Lua 1.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.1/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.1/SHA256SUMS)
 
-**Upgrading from 0.8 or 0.9.** Fully quit KOReader, replace only `2-go7-cover-sync.lua` and reopen the book. The 1.0 companion retains the behavior of 0.9. Upgrading from 0.7 or earlier requires both files.
+**Upgrading from 0.8–1.0.** Fully quit KOReader. Back up the book's entire `.sdr` and the old patches. Move `2-kosync-epub-guard.lua` outside the patches folder and replace `2-go7-cover-sync.lua`. The 1.1 APK is optional for these versions. Your gesture bindings stay intact. From 0.7 or earlier upgrade the APK as well.
+
+## Built-in EPUB Guard 3.1
+
+Manual pulls, comparison and automatic pulls now share the [EPUB Guard](https://github.com/Jovialamigo/koreader-crosspoint-progress-fix) resolver. It preserves valid character offsets, checks the engine immediately and again after 1.5 seconds, and rolls back an unexpected reset to the cover. The delayed check respects subsequent user navigation.
+
+If a character offset is invalid, a verified heading can open at its start. Manual pulls ask before using a paragraph or list item, a distant heading or page 1. Comparison labels the destination on the button. Automatic pulls skip destinations requiring approval. Unresolvable addresses never trigger a jump based on percentage. Guarded uploads still require the exact starting address. After approximate recovery, use Compare to confirm the new local position before resuming automatic uploads.
 
 ## Compare progress
 
@@ -42,8 +48,8 @@ Android can disable a cached app’s wake lock. A short-lived foreground service
 2. In KOReader, open **Tools → Progress sync**. Set the custom server to `https://sync.crosspointreader.com`, sign in, select binary document matching and **turn off built-in automatic sync**. Fully quit KOReader.
 3. Install the APK and open **GO7 Cover Sync**. Check for **Подпись KOReader проверена** (KOReader signature verified). Enable **Управление из KOReader** (allow control from KOReader). Enable **Wi-Fi по требованию** (Wi-Fi on demand, enabled by default). To connect when closing the cover, turn on **Wi-Fi при засыпании**. For optional background pulls, turn on **Автозагрузка при открытии**. If Android blocks the install or the app cannot verify KOReader, stop here.
 4. In the BOOX Apps screen, open Freeze Settings and exclude **GO7 Cover Sync** from freezing. In **Settings → Power → Wi-Fi status during sleep**, select **Disconnect**. This setting also applies when upgrading from 0.2.
-5. Copy `2-go7-cover-sync.lua` and [EPUB Guard](https://github.com/Jovialamigo/koreader-crosspoint-progress-fix) (`2-kosync-epub-guard.lua`, required for on-demand pulls) to `/sdcard/koreader/patches/`. Create the folder if needed. Keep both filenames. Move any old `2-go7-sleep-sync.lua`, `go7-cover.test` or `go7-cover.test.used` out of this folder. The files under [tests](tests/) are for development.
-6. Connect to Wi-Fi and restart KOReader. Open an EPUB with a known position on CrossPoint. If the other reader has the latest progress, **pull it manually first**. The guarded push needs an existing server position. For a new book, verify the local position and initialize it using standard sync before enabling on-demand sync.
+5. Copy only `2-go7-cover-sync.lua` to `/sdcard/koreader/patches/`. Create the folder if needed. Move any standalone `2-kosync-epub-guard.lua` outside this folder. Move any old `2-go7-sleep-sync.lua`, `go7-cover.test` or `go7-cover.test.used` out of this folder. The files under [tests](tests/) are for development.
+6. Connect to Wi-Fi and restart KOReader. Open an EPUB with a known position on CrossPoint. If the other reader has the latest progress, **pull it manually first**. The guarded push needs an existing server position. For a new book, use **Compare progress**, verify the local position and choose **Upload local progress** to create the first record.
 
 ## Automatic pulls
 

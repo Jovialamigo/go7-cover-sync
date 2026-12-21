@@ -12,3 +12,4 @@ java -cp "$tmp:$tmp/policy.jar" local.go7.sleepwifi.RadioTest
 java -cp "$tmp/policy.jar" local.go7.sleepwifi.DemandTestKt
 java -cp "$tmp/policy.jar" local.go7.sleepwifi.HoldTestKt
 luajit tests/cover.lua
+luajit tests/guard.lua
