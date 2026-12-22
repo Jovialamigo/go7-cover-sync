@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 1.2.2
+# Build and test GO7 Cover Sync 1.3
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -30,6 +30,12 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 ```
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
+
+## Version 1.3
+
+Use version code 15, target SDK 28 and Lua 1.3. Check that the **Показывать конфликты при открытии** switch follows **Автозагрузка при открытии** and retains its previous value when disabled. Run the queue tests for dismissal across restarts, stale selections, interrupted comparisons, disabled prompts and temporary Wi-Fi cleanup.
+
+For device testing use a disposable EPUB and an isolated sync account or simulated server. Check open and wake separately. Compare the number of reads and writes before and after each choice. Cancel must preserve the queue without a write. Change the remote record while the dialog is open and verify that the original choice cannot overwrite it.
 
 ## Version 1.2.2
 

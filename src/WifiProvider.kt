@@ -33,7 +33,7 @@ class WifiProvider : ContentProvider() {
             "sleeping", "ready", "off", "restore", "enter", "leave", "delay",
             "sync_begin", "sync_held", "sync_end",
             "sleep_borrow", "sleep_active", "sleep_finish",
-            "auto_pull", "close_push", "changing", "temporary", "demand", "borrow", "finish", "enable", "disable", "toggle" -> true
+            "auto_pull", "show_conflicts", "close_push", "changing", "temporary", "demand", "borrow", "finish", "enable", "disable", "toggle" -> true
             else -> false
         }
         require(known && arg == null && extras == null) { "Invalid command" }
@@ -174,6 +174,8 @@ class WifiProvider : ContentProvider() {
                 "sync_held" -> return port.allowed() && !port.awake() && hold.active(SystemClock.elapsedRealtime())
                 "close_push" -> return port.allowed() && pref.getBoolean("close_push", false)
                 "auto_pull" -> return port.allowed() && port.awake() && pref.getBoolean("auto_pull", false)
+                "show_conflicts" -> return port.allowed() && port.awake() &&
+                    pref.getBoolean("auto_pull", false) && pref.getBoolean("show_conflicts", true)
                 "changing" -> return port.allowed() && when (wifi.wifiState) {
                     WifiManager.WIFI_STATE_ENABLING, WifiManager.WIFI_STATE_DISABLING -> true
                     else -> false

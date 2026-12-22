@@ -1,7 +1,7 @@
 -- Isolated KOReader, Android radio, JSON store and child worker. A restart
 -- reloads the actual user patch with only the in-memory "disk" preserved.
 local files, blobs, tasks, register, server, flags, puts, gets
-local awake, radio, temporary, otherFile
+local awake, radio, temporary, otherFile, dialog, alerts
 local path = "settings/go7-close-queue.json"
 local function copy(t)
     if type(t)~="table" then return t end
@@ -55,7 +55,7 @@ package.loaded["ui/widget/infomessage"]={new=function(_,t) return t end}
 package.loaded.userpatch={registerPatchPluginFunc=function(_,fn) register=fn end}
 package.loaded.docsettings={findSidecarFile=function(_,file) return file..".sdr" end}
 package.loaded.util={partialMD5=function(file) return otherFile or file:match("^(.*)%.epub$") end}
-package.loaded["ffi/sha2"]={md5=function(s) return s:match("^user%z") and "scope" or "different" end}
+package.loaded["ffi/sha2"]={md5=function(s) return s:match("^user%z") and "scope" or s end}
 package.loaded.datastorage={getPatchesDir=function() return "mock" end,getSettingsDir=function() return "settings" end}
 package.loaded.device={model="go7"}
 package.loaded.socket={gettime=function() return 100 end}
@@ -86,9 +86,12 @@ local client={}
 function client:get_progress(u,k,id,cb)
     gets=gets+1
     if flags.fail or not server[id] then return cb(false) end
-    cb(true,{document=id,progress=server[id],percentage=tonumber(server[id])/100,timestamp=31,device_id=flags.source or "reader"})
+    cb(true,{document=id,progress=server[id],percentage=(tonumber(server[id]) or 1)/100,timestamp=flags.stamp or 31,device_id=flags.source or "reader",device=flags.label})
 end
 function client:update_progress(u,k,id,meta,xp,pct,name,device,cb)
+    if flags.explicit then
+        flags.source,flags.label,flags.stamp=device,name,31
+    end
     puts[#puts+1]=id..xp
     if not flags.ignore then server[id]=xp end
     cb(not flags.lost,200,{document=id,timestamp=31})
@@ -131,6 +134,10 @@ local function test(name,fn)
     files,blobs,puts,gets={}, {},{},0
     server,flags={A="10",B="30"},{enter=true,demand=true,close_push=true,borrow=true,finish=true}
     awake,radio,temporary,otherFile=true,false,false,nil
+    dialog,alerts=nil,{}
+    local settings={}
+    G_reader_settings={readSetting=function(_,k,d) return settings[k] or d end,
+        saveSetting=function(_,k,v) settings[k]=v end}
     restart()
     fn()
     assert(not temporary,"radio leak")
@@ -435,4 +442,179 @@ test("return to an old base does not silently resolve a conflict",function()
     a:updateProgress(false,true);drain()
     awake=false;a:onSuspend();drain()
     assert(#puts==0 and row().conflict and server.A=="10")
+end)
+
+-- Exercise the automatic comparison through the actual reader callbacks.
+local ui=package.loaded["ui/uimanager"]
+function ui:show(w)
+    if w.buttons then assert(not dialog);dialog=w elseif w.timeout then alerts[#alerts+1]=w.text end
+end
+function ui:close(w)
+    assert(w)
+    if dialog==w then dialog=nil end
+    if w.dismiss_callback then w.dismiss_callback() end
+end
+local widget={new=function(_,t) return t end}
+for _,name in ipairs({"textwidget","verticalgroup","verticalspan","linewidget"}) do
+    package.loaded["ui/widget/"..name]=widget
+end
+package.loaded["ui/font"]={getFace=function(_,f) return f end}
+package.loaded["ui/size"]={padding={large=10,default=5},line={thin=1}}
+package.loaded["ui/widget/buttondialog"]={new=function(_,t)
+    function t:getAddedWidgetAvailableWidth() return 900 end
+    function t:addWidget(body) self.body=body end
+    return t
+end}
+package.loaded.Spore={new_from_lua=function(spec)
+    assert(spec.methods.update_progress.path=="/api/v1/progress")
+    flags.explicit=true
+    return {}
+end}
+local function setup(xp)
+    flags.auto_pull,flags.show_conflicts,flags.navigate=true,true,true
+    flags.source,flags.label="other","Metalio"
+    server.A=tostring(xp)
+end
+local function queued(xp)
+    book("A",10):close(12);restart();setup(xp)
+end
+local function prompt()
+    assert(dialog and dialog.title=="Конфликт прогресса" and #dialog.buttons==3)
+    assert(not temporary and #puts==0 and #alerts==0)
+    local labels={}
+    for _,v in ipairs(dialog.body) do if v.text then labels[#labels+1]=v.text end end
+    assert(table.concat(labels,"|"):find("Metalio",1,true))
+end
+local function choose(i)
+    local cb=dialog.buttons[i][1].callback
+    cb();cb();drain()
+    assert(not dialog and not temporary)
+end
+local function wake(a)
+    awake=false;a:onSuspend();drain()
+    awake=true;a:onResume();drain()
+end
+test("prompt pending vs remote ahead and use server",function()
+    queued(16);local a=book("A",12);drain();prompt()
+    assert(a:getLastProgress()=="12" and row().conflict)
+    choose(1)
+    assert(a:getLastProgress()=="16" and empty() and #puts==0 and gets==2)
+end)
+test("prompt on wake and explicit local choice",function()
+    flags.auto_pull=false;local a=book("A",10)
+    a:turn(13);setup(18);wake(a);prompt();choose(2)
+    assert(flags.explicit and server.A=="13" and #puts==1 and gets==3 and a:getLastProgress()=="13")
+end)
+test("dismissal lasts across wake and restart until server changes",function()
+    queued(17);local a=book("A",12);drain();prompt();choose(3)
+    wake(a);assert(not dialog and row().conflict and #puts==0)
+    restart();a=book("A",12);drain();assert(not dialog and #puts==0)
+    flags.stamp=33;wake(a);prompt();choose(3)
+    assert(server.A=="17" and a:getLastProgress()=="12")
+end)
+test("tap outside dismisses, manual compare remains available",function()
+    queued(16);local a=book("A",12);drain();prompt()
+    local w=dialog;dialog=nil;w.tap_close_callback();drain()
+    wake(a);assert(not dialog)
+    a:onGoSevenCompareProgress();drain()
+    assert(dialog and dialog.title=="Позиции расходятся");choose(3)
+end)
+test("different local position reopens dismissed comparison",function()
+    queued(18);local a=book("A",12);drain();prompt();choose(3)
+    a:turn(14);wake(a);prompt();choose(3)
+end)
+test("auto pull off never polls for conflicts",function()
+    setup(8);flags.auto_pull=false;local a=book("A",10);drain();wake(a)
+    assert(not dialog and gets==0 and #puts==0 and not radio)
+end)
+test("prompt off preserves guarded auto load and ignores rewind",function()
+    setup(8);flags.show_conflicts=false;local a=book("A",10);drain()
+    assert(not dialog and a:getLastProgress()=="10")
+    server.A="19";wake(a);assert(not dialog and a:getLastProgress()=="19" and #puts==0)
+end)
+test("prompt off preserves unsent changes",function()
+    queued(16);flags.show_conflicts=false;local a=book("A",12);drain()
+    assert(a:getLastProgress()=="12" and not dialog and row().conflict and #puts==0)
+end)
+test("fresh remote rewind prompts but old or own records do not",function()
+    setup(8);radio=true;local a=book("A",10);drain();prompt();choose(3);assert(radio)
+    flags.source="reader";server.A="9";wake(a);assert(not dialog)
+    flags.source="other";G_reader_settings:saveSetting("go7_progress_stamps",{A=40})
+    wake(a);assert(not dialog and a:getLastProgress()=="10" and #puts==0)
+end)
+test("clean forward and equal stay silent",function()
+    setup(14);local a=book("A",10);drain();wake(a)
+    assert(not dialog and a:getLastProgress()=="14" and #puts==0 and #alerts==0)
+end)
+test("offline and invalid targets stay silent",function()
+    queued(18);flags.offline=true;local a=book("A",12);drain()
+    assert(not dialog and gets==0 and not radio)
+    flags.offline=false;server.A="invalid";wake(a)
+    assert(not dialog and a:getLastProgress()=="12" and #puts==0 and #alerts==0)
+end)
+test("only queued local progress advances normally",function()
+    queued(10);local a=book("A",12);drain()
+    assert(not dialog and empty() and a:getLastProgress()=="12" and server.A=="12" and #puts==1)
+end)
+test("equal pending target clears without a write",function()
+    queued(12);book("A",12);drain();assert(empty() and not dialog and gets==1 and #puts==0)
+end)
+test("read-only prompt while close queue paused",function()
+    queued(17);flags.close_push=false;book("A",12);drain();prompt();choose(3)
+    assert(row().xp=="12" and #puts==0)
+end)
+test("page movement while opening defers dialog",function()
+    setup(8);local a=book("A",10);tick();a:turn(11);drain()
+    assert(not dialog and #puts==0 and a:getLastProgress()=="11")
+    wake(a);prompt();choose(3)
+end)
+test("server changes during choice block upload and move",function()
+    queued(17);local a=book("A",12);drain();prompt();server.A="18";choose(2)
+    assert(row().conflict and #puts==0 and a:getLastProgress()=="12" and alerts[1]:find("изменилась"))
+    alerts={};wake(a);prompt();flags.stamp=99;choose(1)
+    assert(row().conflict and a:getLastProgress()=="12" and #puts==0)
+end)
+test("turn closes prompt and invalidates callback",function()
+    queued(18);local a=book("A",12);drain();prompt();local cb=dialog.buttons[2][1].callback
+    a:turn(13);cb();drain();assert(not dialog and #puts==0 and a:getLastProgress()=="13")
+end)
+test("sleep interrupts a prompt without dismissing it forever",function()
+    queued(18);local a=book("A",12);drain();prompt();local stale=dialog.buttons[2][1].callback
+    wake(a);stale();drain();prompt();choose(3)
+end)
+test("both moved since last match without a queued row",function()
+    setup(10);local a=book("A",10);drain()
+    flags.close_push=false;a:close(12);restart();flags.stamp=32;server.A="18"
+    a=book("A",12);drain();prompt();choose(3)
+    assert(a:getLastProgress()=="12" and not row())
+end)
+test("local only change does not cause a prompt",function()
+    setup(10);local a=book("A",10);drain()
+    a:turn(11);wake(a);assert(not dialog and #puts==0 and a:getLastProgress()=="11")
+end)
+test("opt out before response stops dialog",function()
+    setup(8);book("A",10);tick();flags.show_conflicts=false;drain()
+    assert(not dialog and #puts==0 and gets==1)
+end)
+test("first conflict with no saved base survives restart without queue",function()
+    flags.close_push=false;local a=book("A",10)
+    a:turn(12);setup(18);wake(a);prompt();choose(3)
+    a:close();restart();a=book("A",12);drain()
+    assert(not dialog and a:getLastProgress()=="12" and #puts==0)
+    server.A="19";wake(a);prompt();choose(3)
+end)
+test("failed queue comparison does not immediately retry or send",function()
+    queued(18);flags.fail=true;book("A",12);drain()
+    assert(not dialog and gets==1 and #puts==0 and row().xp=="12")
+end)
+test("account change after prompt blocks explicit overwrite",function()
+    queued(18);local a=book("A",12);drain();prompt()
+    a.settings.username="different";choose(2)
+    assert(#puts==0 and a:getLastProgress()=="12" and row().conflict)
+end)
+test("two devices with identical display names are distinct",function()
+    queued(18);local a=book("A",12);drain();prompt()
+    flags.source="another";choose(2)
+    assert(#puts==0 and a:getLastProgress()=="12" and row().conflict)
+    assert(alerts[1]:find("изменилась"))
 end)

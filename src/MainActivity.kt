@@ -31,6 +31,7 @@ class MainActivity : Activity() {
     private lateinit var permit: Switch
     private lateinit var demand: Switch
     private lateinit var pull: Switch
+    private lateinit var conflicts: Switch
     private lateinit var closePush: Switch
     private lateinit var sleepWifi: Switch
     private lateinit var test: Button
@@ -159,6 +160,14 @@ class MainActivity : Activity() {
             "Например, вы продолжили чтение на другом устройстве и отправили прогресс на CrossPoint. Когда вы откроете этот EPUB на BOOX или разбудите читалку с открытой книгой, KOReader проверит позицию.\n\n" +
                 "Автозагрузка переносит только вперёд. Если вы уже перелистнули страницу, переход отменяется.\n\n" +
                 "Выключите, если хотите выбирать позицию вручную через «Сравнить прогресс». Отправка с BOOX продолжит работать."
+        ) { refresh() }
+        conflicts = setting(
+            "show_conflicts", "Показывать конфликты при открытии",
+            "Если оба устройства изменили позицию или CrossPoint предлагает вернуться назад, KOReader предложит выбор. Нужна автозагрузка.",
+            "Например, вы читали без сети на BOOX и продвинулись на другом устройстве. При открытии книги или пробуждении появится окно «Конфликт прогресса».\n\n" +
+                "Можно открыть место с CrossPoint, отправить позицию BOOX или нажать «Отмена». Тот же конфликт повторно не появится, пока данные не изменятся.\n\n" +
+                "Если выключить, спорные позиции можно сравнить вручную. Без автозагрузки автоматической проверки нет.",
+            defaultOn = true
         )
         closePush = setting(
             "close_push", "Отправлять при закрытии книги",
@@ -211,6 +220,7 @@ class MainActivity : Activity() {
         permit.isEnabled = paired && !testing && wifi != null
         demand.isEnabled = permit.isEnabled && permit.isChecked
         pull.isEnabled = demand.isEnabled
+        conflicts.isEnabled = pull.isEnabled && pull.isChecked
         closePush.isEnabled = demand.isEnabled
         sleepWifi.isEnabled = permit.isEnabled && permit.isChecked
         val state = wifi?.wifiState

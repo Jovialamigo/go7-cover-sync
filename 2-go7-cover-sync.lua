@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 -- Includes EPUB Guard 3.1, derived from KOReader contributors' plugins/kosync.koplugin/main.lua.
--- GO7 Cover Sync 1.2.1 (experimental). KOReader Android / EPUB / CrossPoint.
--- Close sync requires companion 1.2. Keep ONYX sleep Wi-Fi and KOReader auto-sync off.
+-- GO7 Cover Sync 1.3 (experimental). KOReader Android / EPUB / CrossPoint.
+-- Automatic conflict prompts require companion 1.3. Keep ONYX sleep Wi-Fi and KOReader auto-sync off.
 local ok, android = pcall(require, "android")
 if not ok or android.app.activity.sdkVersion < 29 then return end
 local UI = require("ui/uimanager")
@@ -288,7 +288,8 @@ local function worker(p, id, upload, comparison)
             if not pct or not (pct >= 0 and pct <= 1) or not stamp or stamp <= 0 then return end
             local device = comparison and type(b.device) == "string" and #b.device <= 128 and b.device or nil
             result = json.encode{xp=b.progress, pct=pct, stamp=stamp, own=b.device_id == p.device_id,
-                device=device}
+                device=device, source=comparison and type(b.device_id) == "string"
+                    and #b.device_id <= 256 and b.device_id or nil}
         end)
         if reader.go7_timeout then return "retry" end
         return result
@@ -349,6 +350,32 @@ local function account(p)
         or (s.custom_server or ""):gsub("/$", "") ~= host
         or (s.checksum_method and s.checksum_method ~= 0) then return end
     return require("ffi/sha2").md5(s.username.."\0"..p.device_id)
+end
+
+-- Remember the last confirmed address and one explicit dismissal per
+-- account/book. Only fingerprints go into KOReader settings.
+local fallbackState = {}
+local function comparisonState(p, id, update)
+    local owner = account(p)
+    if not owner then return {} end
+    local name, key = "go7_comparison_state", owner..":"..id
+    local data = G_reader_settings and G_reader_settings:readSetting(name, {}) or fallbackState
+    if type(data) ~= "table" then data = {} end
+    local state = type(data[key]) == "table" and data[key] or {}
+    if update then
+        data[key] = update
+        if G_reader_settings then G_reader_settings:saveSetting(name, data) else fallbackState = data end
+    end
+    return state
+end
+
+local function fingerprint(xp)
+    return require("ffi/sha2").md5("go7:"..xp)
+end
+
+local function confirmed(p, id, xp, stamp)
+    watermark(id, stamp)
+    if queuePath then comparisonState(p, id, {base=fingerprint(xp)}) end
 end
 
 local function loadQueue()
@@ -566,7 +593,7 @@ function Queue.start(p, skipId)
         if r.xp == row.xp then
             disk.entries[key] = nil
             if not saveQueue(disk) then return Queue.stop("save failed") end
-            watermark(row.id, r.stamp)
+            confirmed(p, row.id, row.xp, r.stamp)
             local a = p.go7_anchor
             if not p.go7_closed and a and a.id == row.id then
                 p.go7_anchor = {doc=a.doc,id=row.id,xp=row.xp,page=locate(a.doc,row.xp)}
@@ -679,7 +706,7 @@ local function moveGuarded(p, doc, r, active, quiet, strict)
         end
         if r.id then
             safe(Queue.clear)(p, r.id)
-            if r.stamp and r.kind == "exact" then watermark(r.id, r.stamp) end
+            if r.stamp and r.kind == "exact" then confirmed(p, r.id, r.xp, r.stamp) end
         end
     end)
     return true
@@ -689,7 +716,7 @@ local function installGuard(plugin)
     local original = plugin.getProgress
     if plugin._epub_pull_guard or not original or not plugin.syncToProgress then return end
     plugin._epub_pull_guard = true
-    guardLog("GO7 1.2.1 attached")
+    guardLog("GO7 1.3 attached")
     function plugin:getProgress(ensure, interactive)
         local doc = self.ui and self.ui.document
         if not interactive or not doc or not doc.file or not doc.file:lower():match("%.epub$")
@@ -707,7 +734,7 @@ local function installGuard(plugin)
         local function unchanged()
             return active() and self.ui.rolling.xpointer == xp and self.ui.rolling.current_page == page
         end
-        guardLog("GO7 1.2.1 manual pull", true)
+        guardLog("GO7 1.3 manual pull", true)
         if ensure and require("ui/network/manager"):willRerunWhenOnline(function()
             if unchanged() then self:getProgress(true, true) end
         end) then return end
@@ -778,27 +805,69 @@ local function applyPosition(p, pos, r)
     return moveGuarded(p, pos.doc, r, active, true, true)
 end
 
-local function applyAuto(p, pos, r)
-    if not r then return "unavailable" end
+local function applyAuto(p, pos, r, showChoice, prompts)
+    if not r or r.empty then return "unavailable" end
     local d = pos.doc
     if not resolveRemote(p, d, r) then return "invalid" end
-    if r.confirm then return "confirmation required" end
-    local page = r.page
-    if not same(pos, snapshot(p)) then return "cancel" end
-    if r.kind == "exact" and page == pos.page and r.xp == pos.xp then
+    if not same(pos, snapshot(p)) or p.ui.rolling.xpointer ~= pos.xp
+        or sleeping() or not wifi("auto_pull") then return "cancel" end
+    -- Re-read the outbox after the request. A deferred pull must never
+    -- silently replace a pending change, even if the switch just changed.
+    local pending, disk = entry(p, pos.id)
+    if queuePath and not disk then return "unreadable queue" end
+    r.doc, r.id = d, pos.id
+    if r.kind == "exact" and same(pos, r) then
         p.go7_anchor = pos
         safe(Queue.clear)(p, pos.id)
-        watermark(pos.id, r.stamp)
+        confirmed(p, pos.id, pos.xp, r.stamp)
         return "equal"
     end
+    local state = comparisonState(p, pos.id)
+    local function conflict()
+        if not prompts or not wifi("show_conflicts") then return "conflict" end
+        local token = fingerprint(table.concat({pos.xp, r.raw, tostring(r.stamp),
+            tostring(r.own), r.device or "", r.source or "", tostring(r.pct)}, "\0"))
+        if state.dismissed == token then return "dismissed" end
+        return showChoice(r, function()
+            state.dismissed = token
+            comparisonState(p, pos.id, state)
+        end)
+    end
+    if pending then
+        -- An exact match to the original base or a prior, recoverable
+        -- upload belongs to the queue. Do not write from the dialog path.
+        if not pending.conflict then
+            if r.raw == pending.base or (r.own and r.raw == pending.attempt
+                and r.pct <= pending.pct) then return "queued" end
+            if r.raw == pending.xp then return "queued" end
+            pending.conflict = true
+            if not saveQueue(disk) then return "save failed" end
+        end
+        return conflict()
+    end
     if r.own then return "own" end
+    local anchor = p.go7_anchor
+    local moved = anchor and anchor.xp ~= pos.xp
+    local base = state.base
+    if moved and anchor.xp == r.raw then return "local only" end
+    if base and base == fingerprint(r.raw) and base ~= fingerprint(pos.xp) then
+        return "local only"
+    end
+    -- A book reopened without a pending row gets a fresh in-memory anchor.
+    -- Keep the original address across restarts until either side is confirmed.
+    if moved and not base then
+        state.base = fingerprint(anchor.xp)
+        comparisonState(p, pos.id, state)
+    end
+    if moved or (base and base ~= fingerprint(pos.xp)) then return conflict() end
     if r.stamp <= watermark(pos.id) or r.stamp <= (p.go7_last_move or 0) then return "stale" end
-    if page < pos.page or d:compareXPointers(pos.xp, r.xp) ~= 1 then return "behind" end
-    if p.ui.rolling.xpointer ~= pos.xp or sleeping()
-        or not wifi("auto_pull") then return "cancel" end
-    r.doc, r.id, r.page = d, pos.id, page
+    if r.kind == "exact" and (r.page < pos.page or d:compareXPointers(pos.xp, r.xp) ~= 1) then
+        return conflict()
+    end
+    if r.confirm then return "confirmation required" end
+    if r.page < pos.page or d:compareXPointers(pos.xp, r.xp) ~= 1 then return "behind" end
     if not applyPosition(p, pos, r) then return "rollback" end
-    log("auto applied", pos.page, page)
+    log("auto applied", pos.page, r.page)
     return "advanced"
 end
 
@@ -824,7 +893,7 @@ local function updatedAt(stamp)
 end
 
 -- Only the explicit choice path may replace newer progress in either direction.
-local function comparisonDialog(p, pos, remote, choose, dismiss)
+local function comparisonDialog(p, pos, remote, choose, dismiss, conflict)
     local Font = require("ui/font")
     local Size = require("ui/size")
     local Text = require("ui/widget/textwidget")
@@ -832,7 +901,7 @@ local function comparisonDialog(p, pos, remote, choose, dismiss)
     local Line = require("ui/widget/linewidget")
     local equal = remote.kind == "exact" and same(pos, remote)
     local pending = entry(p, pos.id)
-    local title = equal and "Позиции совпадают" or remote.empty and "Нет прогресса на сервере"
+    local title = conflict and "Конфликт прогресса" or equal and "Позиции совпадают" or remote.empty and "Нет прогресса на сервере"
         or pending and pending.conflict and "Позиции расходятся"
         or pending and "Прогресс в очереди" or "Прогресс найден!"
     local buttons = {}
@@ -891,7 +960,13 @@ local function comparisonDialog(p, pos, remote, choose, dismiss)
         line((source or "Источник не указан").."  ·  "..updatedAt(remote.stamp), 18)
     end
     section("Локальный прогресс", pos, order == -1)
-    line("BOOX Go 7", 18)
+    local localLabel = "BOOX Go 7"
+    if pending and pending.xp == pos.xp and pending.at > 0 then
+        localLabel = localLabel.."  ·  В очереди  ·  "..updatedAt(pending.at)
+    elseif p.go7_last_move then
+        localLabel = localLabel.."  ·  "..updatedAt(p.go7_last_move)
+    end
+    line(localLabel, 18)
     if remote.kind == "exact" and not equal and remote.page == pos.page then
         line("На этой странице выбраны разные места", 18)
     end
@@ -920,20 +995,21 @@ local function compareResult(t, r, choice, showChoice, p)
         if r.kind ~= "exact" or not same(pos, r) or not r.own or r.stamp ~= t.ack then return "unconfirmed", unconfirmed end
         p.go7_anchor = pos
         safe(Queue.clear)(p, pos.id)
-        watermark(pos.id, r.stamp)
+        confirmed(p, pos.id, pos.xp, r.stamp)
         return "confirmed", "Позиция BOOX сохранена на сервере."
     end
     if not choice then
         if r.kind == "exact" and same(pos, r) then
             p.go7_anchor = pos
             safe(Queue.clear)(p, pos.id)
-            watermark(pos.id, r.stamp)
+            confirmed(p, pos.id, pos.xp, r.stamp)
         end
         return showChoice(r)
     end
     local old = choice.remote
     if not (old.empty and r.empty) and not (same(old, r) and old.raw == r.raw and old.stamp == r.stamp
-        and old.pct == r.pct and old.own == r.own and old.device == r.device) then
+        and old.pct == r.pct and old.own == r.own and old.device == r.device
+        and old.source == r.source) then
         return "conflict", "Позиция на сервере изменилась. Сравните заново."
     end
     if choice.side == "server" and not r.empty then
@@ -972,7 +1048,8 @@ local function transfers(p)
         log(ticket.auto and "auto end" or "manual end", reason, ok)
         -- Resume unrelated books, but never retry a cancelled or unconfirmed
         -- manual action on the current book. A dialog selection starts a new job.
-        if not ticket.auto and reason ~= "suspend" and reason ~= "close"
+        if (not ticket.auto or (ticket.prompt and reason == "dismiss"))
+            and reason ~= "suspend" and reason ~= "close"
             and reason ~= "local" and reason ~= "server" then
             safe(Queue.start)(p, ticket.pos.id)
         end
@@ -989,6 +1066,7 @@ local function transfers(p)
         if same(remote, pos) then
             p.go7_anchor = pos
             safe(Queue.clear)(p, pos.id)
+            confirmed(p, pos.id, pos.xp, remote.stamp)
             log("manual already synced")
             return "Позиции совпадают."
         end
@@ -1006,7 +1084,7 @@ local function transfers(p)
         end
         safe(Queue.clear)(p, pos.id)
         p.go7_anchor = pos
-        watermark(pos.id, check.stamp)
+        confirmed(p, pos.id, pos.xp, check.stamp)
         return "Прогресс отправлен."
     end
 
@@ -1031,6 +1109,7 @@ local function transfers(p)
             return notice("Позиция изменилась. Сравните прогресс заново.")
         end
         local ticket = {auto=auto, compare=compare, pos=pos, tries=0, demand=wifi("demand")}
+        ticket.prompts = auto and wifi("show_conflicts")
         job = ticket
         log(auto and "auto begin" or "manual begin", trigger or kind, pos.page)
         if compare then
@@ -1043,21 +1122,28 @@ local function transfers(p)
             }
             UI:show(ticket.wait)
         end
-        local function showChoice(remote)
+        local function showChoice(remote, onDismiss)
             -- No Wi-Fi lease is needed while the user is deciding.
             release(ticket)
             local wait = ticket.wait
             ticket.wait = nil
-            UI:close(wait)
+            if wait then UI:close(wait) end
+            ticket.prompt = onDismiss ~= nil
+            ticket.applying = false
             local count = pos.doc:getPageCount()
             local function selectSide(side)
                 if job ~= ticket or not ticket.dialog then return end
+                if not side and onDismiss then safe(onDismiss)() end
                 finish(side or "dismiss")
                 if side then start("compare", nil, {side=side,pos=pos,remote=remote,count=count}) end
             end
             ticket.dialog = comparisonDialog(p, pos, remote, selectSide, function()
-                if job == ticket then ticket.dialog=nil; finish("dismiss") end
-            end)
+                if job == ticket then
+                    if onDismiss then safe(onDismiss)() end
+                    ticket.dialog=nil
+                    finish("dismiss")
+                end
+            end, ticket.prompt)
             UI:show(ticket.dialog)
             return "waiting"
         end
@@ -1099,7 +1185,7 @@ local function transfers(p)
                         return state, msg
                     end
                     ticket.applying = true
-                    return applyAuto(p, pos, candidate)
+                    return applyAuto(p, pos, candidate, showChoice, ticket.prompts)
                 end
                 local changing = wifi("changing")
                 if not changing and not ticket.acquired then
@@ -1124,7 +1210,7 @@ local function transfers(p)
                 if not same(pos, snapshot(p)) then return "moved", "Позиция изменилась. Синхронизация отменена." end
                 if auto or compare then
                     log(auto and "auto online" or "compare online", trigger or ticket.phase or "read")
-                    ticket.result, ticket.dispose = worker(p, pos.id, ticket.phase == "write" and pos or nil, compare)
+                    ticket.result, ticket.dispose = worker(p, pos.id, ticket.phase == "write" and pos or nil, compare or ticket.prompts)
                     if not ticket.result then return "unavailable" end
                     ticket.reads = 0
                     UI:scheduleIn(0.1, poll)
@@ -1145,7 +1231,12 @@ local function transfers(p)
                     or "Не удалось сравнить прогресс. Повторите попытку."
             end
             finish(reason)
-            if auto then safe(Queue.start)(p) end
+            if auto then
+                -- Only a validated queue preflight may retry this book here.
+                local skip
+                if reason ~= "queued" then skip = pos.id end
+                safe(Queue.start)(p, skip)
+            end
             if message and not auto and not sleeping() then notice(message) end
         end
         if auto then UI:scheduleIn(0.25, poll) else poll() end
@@ -1165,9 +1256,10 @@ local function transfers(p)
             pending, disk = entry(p, p.go7_anchor.id)
             if not disk then return log("auto deferred for unreadable queue") end
         end
-        if pending then
+        local enabled = wifi("auto_pull")
+        if pending and not (enabled and wifi("show_conflicts")) then
             log("auto deferred for queue")
-        elseif wifi("auto_pull") then
+        elseif enabled then
             start("auto", trigger)
             if job then return end
         end
@@ -1222,7 +1314,7 @@ local function transfers(p)
         Queue.stop("stock push")
         return update(self, ensure, interactive, on_suspend)
     end
-    return finish, autoStart
+    return finish, autoStart, function() return job ~= nil end
 end
 
 local function attach(p)
@@ -1232,9 +1324,9 @@ local function attach(p)
     local test=exists(testfile) or exists(testfile..".used")
     local armed,verify,suspended,pending
     local active,closed=false,false
-    local cancel, autoStart
+    local cancel, autoStart, busy
     if not test and p.getProgress and p.updateProgress then
-        cancel, autoStart = transfers(p)
+        cancel, autoStart, busy = transfers(p)
     end
     local function enter()
         if closed or not p.go7_anchor or p.settings.auto_sync or sleeping() then return end
@@ -1291,7 +1383,7 @@ local function attach(p)
         if not p.go7_anchor then return log("ineligible") end
         enter()
         if not wifi("ready") then log("helper disabled, missing or Wi-Fi off") end
-        log(test and "test" or "ready",p.go7_anchor.page,"v1.2.1")
+        log(test and "test" or "ready",p.go7_anchor.page,"v1.3")
         if not test then safe(Queue.restore)(p, p.go7_anchor) end
         if active and autoStart then autoStart("open") end
         if not test or not exists(testfile) or exists(testfile..".used") then return end
@@ -1423,7 +1515,7 @@ local function attach(p)
             if not test and same(pos,r) then
                 p.go7_anchor=pos
                 safe(Queue.clear)(p, pos.id)
-                if task.checking then watermark(pos.id,r.stamp) end
+                confirmed(p, pos.id, pos.xp, r.stamp)
                 log(task.checking and "sleep verified" or "already synced")
                 return complete()
             end
@@ -1477,7 +1569,7 @@ local function attach(p)
                 if not suspended and not connected() then restore() end
             end))
         end
-        if not wasAsleep and active and not test then safe(Queue.start)(p) end
+        if not wasAsleep and active and not test and not (busy and busy()) then safe(Queue.start)(p) end
         if not verify then return end
         local stamp=verify
         verify=nil
