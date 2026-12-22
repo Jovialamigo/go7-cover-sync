@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 1.1
+# Build and test GO7 Cover Sync 1.2
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -31,9 +31,23 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
 
+## Version 1.2
+
+The Android companion adds the opt-in `close_push` command and a separate switch. Version code 12 retains target SDK 28 and the same permissions. The queue lives in KOReader. The companion only reports the switch state and handles radio commands.
+
+Run `luajit tests/queue.lua` for the queue-specific cases. This harness loads the shipping patch, substitutes a scheduler that only accepts numeric delays and simulates restarting KOReader with only the saved file retained. It covers interrupted writes, stale files, account isolation, two-book switches, disabled sending, server conflicts and lost acknowledgments.
+
+### Device checks
+
+- With the switch disabled, turning a page and returning to the library saved the local position only. With sending enabled and Wi-Fi on demand disabled, a forward page turn and close saved one row. After force-stopping KOReader, reopening the book recovered both the old server base and the local target.
+- Opening a second EPUB after restart retried the first book. A test build blocked the write and the unconfirmed row survived. With simulated responses on BOOX the row cleared after a matching readback. A crash caused by scheduling a boolean delay on completion was fixed and the scenario repeated.
+- With the production patch and signed APK, an authorized live close advanced one page, verified the position through a second GET and released temporary Wi-Fi. An independent GET confirmed it. The comparison dialog then restored the original position. A final unchanged close produced no duplicate upload.
+
+For live testing, use a test account or get permission first. Preserve the exact XPointer before testing. Returning to the same page can select a different location. Server timestamps and reading history can change during testing.
+
 ## Release 1.1
 
-The Lua file includes the manual EPUB Guard 3.1 checks, with a shared resolver and post-navigation verification. The signed 1.1 APK updates the version label and Android version code (11). It keeps the behavior, permissions and target SDK 28 of 1.0. Users with companion 0.8–1.0 can keep it when upgrading the Lua patch. Run both Lua suites from the repository root. The guard suite exercises the embedded patch without loading any other user patch.
+The Lua file includes the manual EPUB Guard 3.1 checks, with a shared resolver and post-navigation verification. The signed 1.1 APK updates the version label and Android version code (11). It keeps the behavior, permissions and target SDK 28 of 1.0. Users with companion 0.8–1.0 can keep it when upgrading the Lua patch. Run the Lua suites from the repository root. The guard suite exercises the embedded patch without loading any other user patch.
 
 On BOOX Go 7 with the 0.9 companion, cold-open and wake checks skipped identical positions. Manual pull and comparison both restored the exact earlier location. Two different addresses on the same page remained distinct. Dismissing comparison preserved both positions. An ordinary push skipped a duplicate and blocked a conflict. With Wi-Fi initially off, Android sleep triggered one forward upload, then released the CPU hold and temporary connection. Explicit comparison restored the starting XPointer on the server. Both real writes were independently verified through GET. Live writes change the server timestamp and attribution. Use a test book or obtain permission first.
 

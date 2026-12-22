@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 -- Includes EPUB Guard 3.1, derived from KOReader contributors' plugins/kosync.koplugin/main.lua.
--- GO7 Cover Sync 1.1 (experimental). KOReader Android / EPUB / CrossPoint.
--- Requires local.go7.sleepwifi 0.8+ and native Wi-Fi off on sleep. Keep KOReader auto-sync off.
+-- GO7 Cover Sync 1.2 (experimental). KOReader Android / EPUB / CrossPoint.
+-- Close sync requires companion 1.2. Keep ONYX sleep Wi-Fi and KOReader auto-sync off.
 local ok, android = pcall(require, "android")
 if not ok or android.app.activity.sdkVersion < 29 then return end
 local UI = require("ui/uimanager")
@@ -330,6 +330,236 @@ local function watermark(id, stamp)
     return old
 end
 
+-- Closing a Reader destroys its document. Keep only plain data in the
+-- outbox and use a single UI-scheduled worker across reader instances.
+local Queue = {}
+local storage = require("datastorage")
+local queuePath = storage.getSettingsDir and storage:getSettingsDir().."/go7-close-queue.json"
+local draining
+local function account(p)
+    local s = p.settings
+    if not queuePath or not s or s.auto_sync or not s.username or not s.userkey or not p.device_id
+        or (s.custom_server or ""):gsub("/$", "") ~= host
+        or (s.checksum_method and s.checksum_method ~= 0) then return end
+    return require("ffi/sha2").md5(s.username.."\0"..p.device_id)
+end
+
+local function loadQueue()
+    local f, _, errno = io.open(queuePath, "rb")
+    if not f then
+        if errno == 2 then return {version=1, entries={}} end
+        return nil
+    end
+    local bytes = f:read("*a")
+    f:close()
+    local ok, q = pcall(require("json").decode, bytes)
+    if ok and type(q) == "table" and q.version == 1 and type(q.entries) == "table" then return q end
+    -- Do not overwrite an unreadable or newer format.
+    log("queue unreadable")
+end
+
+local function saveQueue(q)
+    local tmp = queuePath..".tmp"
+    local data = require("json").encode(q)
+    local f = io.open(tmp, "wb")
+    if not f then return false end
+    local ok = f:write(data) and f:flush()
+    if ok then ok = require("ffi/util").fsyncOpenedFile(f) end
+    local closed = f:close()
+    if not ok or not closed or not os.rename(tmp, queuePath) then return false end
+    local util = require("ffi/util")
+    if util.fsyncDirectory then util.fsyncDirectory(queuePath) end
+    return true
+end
+
+local function validRow(key, row, owner)
+    return type(row) == "table" and type(row.id) == "string" and key == owner..":"..row.id
+        and type(row.file) == "string" and row.file:lower():match("%.epub$")
+        and type(row.xp) == "string" and #row.xp > 0 and #row.xp <= 4096
+        and type(row.base) == "string" and #row.base > 0 and #row.base <= 4096
+        and row.base ~= row.xp and type(row.pct) == "number" and row.pct >= 0 and row.pct <= 1
+        and type(row.at) == "number"
+end
+
+local function entry(p, id)
+    local owner = account(p)
+    if not owner then return end
+    local q = loadQueue()
+    if not q then return end
+    local key = owner..":"..id
+    local row = q.entries[key]
+    if row and not validRow(key, row, owner) then return nil end
+    return row, q, key
+end
+
+-- A verified manual choice supersedes any queued position for this book.
+function Queue.clear(p, id)
+    local old, q, key = entry(p, id)
+    if not old then return end
+    q.entries[key] = nil
+    if not saveQueue(q) then log("queue clear failed") end
+end
+
+function Queue.restore(p, pos)
+    local old = entry(p, pos.id)
+    if not old then return end
+    if old.conflict then log("queue needs comparison", pos.page) end
+    local page = locate(pos.doc, old.base)
+    if page then
+        p.go7_anchor = {doc=pos.doc,id=pos.id,xp=old.base,page=page}
+        log("queue restored", page, pos.page)
+    else
+        log("queue invalid base")
+    end
+end
+
+function Queue.capture(p)
+    if not queuePath or not wifi("close_push") then return end
+    local pos = snapshot(p)
+    local base = p.go7_anchor
+    if not pos or not base or base.id ~= pos.id or base.doc ~= pos.doc then return end
+    local old, q, key = entry(p, pos.id)
+    if not q then return log("queue load failed") end
+    local start = base.xp
+    if not locate(pos.doc, start) then return log("queue invalid base") end
+    if start == pos.xp or pos.doc:compareXPointers(start, pos.xp) ~= 1 then
+        -- A rewind must never leave a later, abandoned position ready to send.
+        if old then Queue.clear(p, pos.id) end
+        return log("queue unchanged or backward")
+    end
+    if old and old.xp == pos.xp and old.file == pos.doc.file and old.base == start then return end
+    q.entries[key] = {id=pos.id,file=pos.doc.file,base=start,xp=pos.xp,
+        pct=pos.pct,page=pos.page,at=os.time(),conflict=old and old.conflict or nil}
+    if not saveQueue(q) then return log("queue save failed") end
+    log("queue saved", pos.page)
+end
+
+function Queue.stop(reason)
+    local task = draining
+    if not task then return end
+    draining = nil
+    if task.dispose then pcall(task.dispose) end
+    if task.borrowed then pcall(wifi,"finish") end
+    log("queue end", reason)
+end
+
+-- The file may have been reopened with sending disabled since the snapshot.
+-- Never execute sidecar contents or mutate them during a retry.
+local function stillSaved(row)
+    local file = require("docsettings"):findSidecarFile(row.file, true)
+    if not file then return false end
+    local f = io.open(file, "r")
+    if not f then return false end
+    local xp
+    for line in f:lines() do
+        xp = line:match('^%s*%["last_xpointer"%]%s*=%s*"([^"]+)"')
+        if xp then break end
+    end
+    f:close()
+    return xp == row.xp
+end
+
+function Queue.start(p)
+    if draining or not queuePath or not wifi("close_push") or sleeping() then return end
+    local owner = account(p)
+    if not owner then return end
+    local q = loadQueue()
+    if not q then return end
+    local rows = {}
+    for key, row in pairs(q.entries) do
+        if validRow(key, row, owner) and not row.conflict then rows[#rows+1] = row end
+    end
+    if #rows == 0 then return end
+    table.sort(rows, function(a,b) return a.at < b.at end)
+    local t = {index=1, waits=0, demand=wifi("demand")}
+    draining = t
+    log("queue begin", #rows)
+
+    local function advance(reason)
+        log("queue", reason, rows[t.index].page)
+        t.index = t.index + 1
+        t.phase = nil
+        if not rows[t.index] then return Queue.stop("complete") end
+        return 0.05
+    end
+    local function step()
+        if sleeping() or not wifi("close_push") or account(p) ~= owner
+            or (t.demand and not wifi("demand")) then return Queue.stop("paused") end
+        if not t.online then
+            t.waits = t.waits + 1
+            if t.waits > 60 then return Queue.stop("offline") end
+            if wifi("changing") then return 0.25 end
+            if t.demand and not t.borrowed then
+                if not wifi("borrow") then return Queue.stop("denied") end
+                t.borrowed = true
+            elseif not t.demand and not wifi("ready") then return Queue.stop("offline") end
+            if not connected() or not wifi("ready") then return 0.25 end
+            t.online = true
+        end
+        local row = rows[t.index]
+        if not t.result then
+            if not connected() or not wifi("ready") then return Queue.stop("offline") end
+            local current = entry(p,row.id)
+            if not current or current.xp ~= row.xp or current.base ~= row.base
+                or current.at ~= row.at or current.file ~= row.file or current.conflict then
+                return advance("changed")
+            end
+            if require("util").partialMD5(row.file) ~= row.id then return advance("identity blocked") end
+            if not p.go7_closed and p.go7_anchor and p.go7_anchor.id == row.id then
+                local live = snapshot(p)
+                if not live or (t.phase ~= "verify" and live.xp ~= row.xp) then return advance("reader moved") end
+            elseif t.phase == "write" and not stillSaved(row) then
+                return advance("saved position changed")
+            end
+            t.result, t.dispose = worker(p, row.id, t.phase == "write" and row or nil)
+            if not t.result then return Queue.stop("worker unavailable") end
+            t.ticks = 0
+            return 0.1
+        end
+        local done, r = t.result()
+        if not done then
+            t.ticks = t.ticks + 1
+            if t.ticks > 120 then return Queue.stop("timeout") end
+            return 0.1
+        end
+        t.result, t.dispose = nil, nil
+        if t.phase == "write" then
+            -- A lost ACK can still mean success. Only a fresh GET can clear a row.
+            t.phase = "verify"
+            return 0.1
+        end
+        if not r then return advance("unavailable") end
+        local current, disk, key = entry(p, row.id)
+        if not current or current.xp ~= row.xp or current.base ~= row.base
+            or current.at ~= row.at then return advance("changed") end
+        if r.xp == row.xp then
+            disk.entries[key] = nil
+            if not saveQueue(disk) then return Queue.stop("save failed") end
+            watermark(row.id, r.stamp)
+            local a = p.go7_anchor
+            if not p.go7_closed and a and a.id == row.id then
+                p.go7_anchor = {doc=a.doc,id=row.id,xp=row.xp,page=locate(a.doc,row.xp)}
+            end
+            return advance(t.phase and "verified" or "already synced")
+        end
+        if r.xp ~= row.base then
+            current.conflict = true
+            if not saveQueue(disk) then return Queue.stop("save failed") end
+            return advance("conflict")
+        end
+        if t.phase == "verify" then return advance("unconfirmed") end
+        t.phase = "write"
+        return 0.01
+    end
+    local function poll()
+        if draining ~= t then return end
+        local ok, delay = pcall(step)
+        if not ok then return Queue.stop("error") end
+        if type(delay) == "number" then UI:scheduleIn(delay, poll) end
+    end
+    UI:scheduleIn(0.35, poll)
+end
+
 local function guardLog(line, reset)
     pcall(function()
         local f = io.open(dir.."kosync-position.txt", reset and "w" or "a")
@@ -400,7 +630,10 @@ local function moveGuarded(p, doc, r, active, quiet, strict)
             if before and before > 1 then rollback("Не удалось удержать позицию в книге.") end
             return
         end
-        if r.id and r.stamp and r.kind == "exact" then watermark(r.id, r.stamp) end
+        if r.id then
+            safe(Queue.clear)(p, r.id)
+            if r.stamp and r.kind == "exact" then watermark(r.id, r.stamp) end
+        end
     end)
     return true
 end
@@ -409,7 +642,7 @@ local function installGuard(plugin)
     local original = plugin.getProgress
     if plugin._epub_pull_guard or not original or not plugin.syncToProgress then return end
     plugin._epub_pull_guard = true
-    guardLog("GO7 1.1 attached")
+    guardLog("GO7 1.2 attached")
     function plugin:getProgress(ensure, interactive)
         local doc = self.ui and self.ui.document
         if not interactive or not doc or not doc.file or not doc.file:lower():match("%.epub$")
@@ -427,7 +660,7 @@ local function installGuard(plugin)
         local function unchanged()
             return active() and self.ui.rolling.xpointer == xp and self.ui.rolling.current_page == page
         end
-        guardLog("GO7 1.1 manual pull", true)
+        guardLog("GO7 1.2 manual pull", true)
         if ensure and require("ui/network/manager"):willRerunWhenOnline(function()
             if unchanged() then self:getProgress(true, true) end
         end) then return end
@@ -507,6 +740,7 @@ local function applyAuto(p, pos, r)
     if not same(pos, snapshot(p)) then return "cancel" end
     if r.kind == "exact" and page == pos.page and r.xp == pos.xp then
         p.go7_anchor = pos
+        safe(Queue.clear)(p, pos.id)
         watermark(pos.id, r.stamp)
         return "equal"
     end
@@ -550,8 +784,10 @@ local function comparisonDialog(p, pos, remote, choose, dismiss)
     local Span = require("ui/widget/verticalspan")
     local Line = require("ui/widget/linewidget")
     local equal = remote.kind == "exact" and same(pos, remote)
+    local pending = entry(p, pos.id)
     local title = equal and "Позиции совпадают" or remote.empty and "Нет прогресса на сервере"
-        or "Прогресс найден!"
+        or pending and pending.conflict and "Позиции расходятся"
+        or pending and "Прогресс в очереди" or "Прогресс найден!"
     local buttons = {}
     local function button(text, side)
         buttons[#buttons+1] = {{
@@ -636,10 +872,18 @@ local function compareResult(t, r, choice, showChoice, p)
     if t.phase == "verify" then
         if r.kind ~= "exact" or not same(pos, r) or not r.own or r.stamp ~= t.ack then return "unconfirmed", unconfirmed end
         p.go7_anchor = pos
+        safe(Queue.clear)(p, pos.id)
         watermark(pos.id, r.stamp)
         return "confirmed", "Позиция BOOX сохранена на сервере."
     end
-    if not choice then return showChoice(r) end
+    if not choice then
+        if r.kind == "exact" and same(pos, r) then
+            p.go7_anchor = pos
+            safe(Queue.clear)(p, pos.id)
+            watermark(pos.id, r.stamp)
+        end
+        return showChoice(r)
+    end
     local old = choice.remote
     if not (old.empty and r.empty) and not (same(old, r) and old.raw == r.raw and old.stamp == r.stamp
         and old.pct == r.pct and old.own == r.own and old.device == r.device) then
@@ -681,7 +925,7 @@ local function transfers(p)
         log(ticket.auto and "auto end" or "manual end", reason, ok)
         return not ticket.auto, temporary
     end
-    addActions(p, function() return job ~= nil end)
+    addActions(p, function() return job ~= nil or draining ~= nil end)
 
     local function guardedPush(pos)
         local remote = read(p, pos)
@@ -691,6 +935,7 @@ local function transfers(p)
         end
         if same(remote, pos) then
             p.go7_anchor = pos
+            safe(Queue.clear)(p, pos.id)
             log("manual already synced")
             return "Позиции совпадают."
         end
@@ -701,12 +946,18 @@ local function transfers(p)
         if not wifi("demand") or not wifi("ready") then return "Отправка отменена." end
         local stamp = push(p, pos)
         if not stamp then return "Нет подтверждения. Сверьте прогресс перед повтором." end
+        if entry(p, pos.id) then
+            local check = read(p, pos)
+            if not same(check, pos) then return "Нет подтверждения. Сверьте прогресс перед повтором." end
+            safe(Queue.clear)(p, pos.id)
+        end
         p.go7_anchor = pos
         watermark(pos.id, stamp)
         return "Прогресс отправлен."
     end
 
     local function start(kind, trigger, choice)
+        Queue.stop("interactive")
         local auto = kind == "auto"
         if job and job.auto and not auto then finish("manual override") end
         if job then
@@ -840,6 +1091,7 @@ local function transfers(p)
                     or "Не удалось сравнить прогресс. Повторите попытку."
             end
             finish(reason)
+            if auto then safe(Queue.start)(p) end
             if message and not auto and not sleeping() then notice(message) end
         end
         if auto then UI:scheduleIn(0.25, poll) else poll() end
@@ -852,7 +1104,15 @@ local function transfers(p)
         return true
     end
     local function autoStart(trigger)
-        if not job and wifi("auto_pull") then start("auto", trigger) end
+        if job then return end
+        -- Never replace an unsent local change with an automatic pull.
+        if p.go7_anchor and entry(p, p.go7_anchor.id) then
+            log("auto deferred for queue")
+        elseif wifi("auto_pull") then
+            start("auto", trigger)
+            if job then return end
+        end
+        Queue.start(p)
     end
     -- Catch even a turn followed by a return to the same page before the next poll.
     local function moved(page, offset)
@@ -887,6 +1147,7 @@ local function transfers(p)
             local id, reason = verifiedId(self)
             if not id then return notice(reason) end
         end
+        Queue.stop("stock pull")
         return get(self, ensure, interactive)
     end
     function p:updateProgress(ensure, interactive, on_suspend)
@@ -897,12 +1158,14 @@ local function transfers(p)
             local id, reason = verifiedId(self)
             if not id then return notice(reason) end
         end
+        Queue.stop("stock push")
         return update(self, ensure, interactive, on_suspend)
     end
     return finish, autoStart
 end
 
 local function attach(p)
+    Queue.stop("new reader")
     if p.settings.auto_sync or UI.looper or p.onSuspend or p.onResume then return end
     if exists(dir.."2-go7-sleep-sync.lua") then return log("old sleep patch present") end
     local test=exists(testfile) or exists(testfile..".used")
@@ -937,11 +1200,15 @@ local function attach(p)
     end
     local oldClose=p.onCloseDocument
     p.onCloseDocument=function(self,...)
+        if closed then return end
+        Queue.stop("close")
+        if not test then safe(Queue.capture)(self) end
         closed=true
         self.go7_closed=true
         stopSleep()
         if cancel then cancel('close') end
         safe(leave)()
+        if not test then safe(Queue.start)(self) end
         if oldClose then return oldClose(self,...) end
     end
     local function restore()
@@ -962,7 +1229,8 @@ local function attach(p)
         if not p.go7_anchor then return log("ineligible") end
         enter()
         if not wifi("ready") then log("helper disabled, missing or Wi-Fi off") end
-        log(test and "test" or "ready",p.go7_anchor.page,"v1.1")
+        log(test and "test" or "ready",p.go7_anchor.page,"v1.2")
+        if not test then safe(Queue.restore)(p, p.go7_anchor) end
         if active and autoStart then autoStart("open") end
         if not test or not exists(testfile) or exists(testfile..".used") then return end
         if not connected() or not wifi("ready") then return log("test unavailable") end
@@ -1071,8 +1339,17 @@ local function attach(p)
             task.result, task.dispose = nil, nil
             if task.write then
                 if not r or not r.ack then return endSleep("unconfirmed") end
+                if test then
+                    verify=r.ack
+                elseif entry(p,pos.id) then
+                    -- A queued book may have advanced since reopening. Verify
+                    -- the new target before retiring its previous snapshot.
+                    task.write, task.checking = nil, true
+                    return 0.1
+                else
+                    watermark(pos.id,r.ack)
+                end
                 p.go7_anchor=pos
-                if test then verify=r.ack else watermark(pos.id,r.ack) end
                 return complete()
             end
             if timeout and not task.retried then
@@ -1086,9 +1363,12 @@ local function attach(p)
             log("GET",pos.page,r.page,"exact",same(pos,r),"own",r.own,"ts",r.stamp)
             if not test and same(pos,r) then
                 p.go7_anchor=pos
-                log("already synced")
+                safe(Queue.clear)(p, pos.id)
+                if task.checking then watermark(pos.id,r.stamp) end
+                log(task.checking and "queue sleep verified" or "already synced")
                 return complete()
             end
+            if task.checking then return endSleep("queue sleep unconfirmed") end
             if not same(p.go7_anchor,r) or (test and (not same(pos,r)
                 or math.abs(pos.pct-r.pct)>=0.01)) then return endSleep("skip conflict") end
             -- Only one PUT, after checking the session, position and radio again.
@@ -1106,8 +1386,11 @@ local function attach(p)
     end
     p.onSuspend=safe(function()
         if closed or suspended then return end
+        local loan = draining and draining.borrowed
+        Queue.stop("suspend")
         local interrupted, releasing
         if cancel then interrupted, releasing = cancel("suspend") end
+        releasing = releasing or loan
         if p.settings.auto_sync or not sleeping() then
             leave()
             return log("skip awake or disabled")
@@ -1130,6 +1413,7 @@ local function attach(p)
                 if not suspended and not connected() then restore() end
             end))
         end
+        if not wasAsleep and active and not test then safe(Queue.start)(p) end
         if not verify then return end
         local stamp=verify
         verify=nil

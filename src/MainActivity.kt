@@ -27,6 +27,7 @@ class MainActivity : Activity() {
     private lateinit var permit: Switch
     private lateinit var demand: Switch
     private lateinit var pull: Switch
+    private lateinit var closePush: Switch
     private lateinit var sleepWifi: Switch
     private lateinit var test: Button
     private var testing = false
@@ -66,7 +67,7 @@ class MainActivity : Activity() {
         }
         scroll.addView(stack)
         setContentView(scroll)
-        line("BOOX GO 7   /   KOREADER                            1.1", 12, 0, true)
+        line("BOOX GO 7   /   KOREADER                            1.2", 12, 0, true)
         line("GO7 Cover Sync", 28, 9, true)
         status = line("", 16, 6)
         rule()
@@ -95,7 +96,7 @@ class MainActivity : Activity() {
             }
         }
         add(demand, 0)
-        line("Временно включать Wi-Fi для ручной синхронизации и автозагрузки.", 14, 0)
+        line("Временно включать Wi-Fi для ручной синхронизации, автозагрузки и отправки при закрытии книги.", 14, 0)
         pull = Switch(this).apply {
             text = "Автозагрузка при открытии"
             setTextColor(Color.BLACK)
@@ -108,6 +109,18 @@ class MainActivity : Activity() {
         }
         add(pull, 6)
         line("При открытии EPUB и пробуждении перейти к более позднему месту с другого устройства. Ошибки не прерывают чтение.", 14, 0)
+        closePush = Switch(this).apply {
+            text = "Отправлять при закрытии книги"
+            setTextColor(Color.BLACK)
+            textSize = 17f
+            minHeight = dp(48)
+            isChecked = pref.getBoolean("close_push", false)
+            setOnCheckedChangeListener { _, checked ->
+                pref.edit().putBoolean("close_push", checked).commit()
+            }
+        }
+        add(closePush, 6)
+        line("При выходе в библиотеку или смене книги сохранить прогресс и отправить его на CrossPoint. Без сети позиция останется в очереди. Выключение приостанавливает очередь.", 14, 0)
         sleepWifi = Switch(this).apply {
             text = "Wi-Fi при засыпании"
             setTextColor(Color.BLACK)
@@ -155,6 +168,7 @@ class MainActivity : Activity() {
         permit.isEnabled = paired && !testing && wifi != null
         demand.isEnabled = permit.isEnabled && permit.isChecked
         pull.isEnabled = demand.isEnabled
+        closePush.isEnabled = demand.isEnabled
         sleepWifi.isEnabled = permit.isEnabled && permit.isChecked
         val state = wifi?.wifiState
         val on = state == WifiManager.WIFI_STATE_ENABLED

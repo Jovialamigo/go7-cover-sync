@@ -1,10 +1,20 @@
-# GO7 Cover Sync 1.1
+# GO7 Cover Sync 1.2
 
 [Инструкция на русском](README.ru.md) · [Build and test](BUILD.md)
 
-[APK 1.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.1/GO7-CoverSync.apk) · [Lua 1.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.1/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.1/SHA256SUMS)
+[APK 1.2](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2/GO7-CoverSync.apk) · [Lua 1.2](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2/SHA256SUMS)
 
-**Upgrading from 0.8–1.0.** Fully quit KOReader. Back up the book's entire `.sdr` and the old patches. Move `2-kosync-epub-guard.lua` outside the patches folder and replace `2-go7-cover-sync.lua`. The 1.1 APK is optional for these versions. Your gesture bindings stay intact. From 0.7 or earlier upgrade the APK as well.
+**Update both components to 1.2 to enable sync on book close.** Back up the book sidecars and patch. Quit KOReader, install the signed APK over the previous version and replace `2-go7-cover-sync.lua`. Move any standalone `2-kosync-epub-guard.lua` outside the patches folder. Existing gestures remain intact.
+
+## Sync on book close
+
+Enable **Управление из KOReader** and **Отправлять при закрытии книги** in the companion. This new option defaults to off. Enable **Wi-Fi по требованию** to connect temporarily. Otherwise the queue needs Wi-Fi already on. Sleep sync has separate controls.
+
+- Closing a book or switching to another saves forward progress before the reader unloads the EPUB. Network operations run asynchronously. A new book needs an initial CrossPoint position created through Compare.
+- The queue retains one target per account and book across restarts. Further offline reading updates the target while preserving its original base. Returning to or behind the base cancels that pending advance. Use Compare for deliberate rewinds.
+- Before a write the patch checks the EPUB and the server base. A matching destination skips the write. A fresh read confirms a successful upload. An unexpected server position pauses that book for manual comparison. Automatic pulls cannot overwrite pending local progress.
+- Offline or unconfirmed rows remain for a later book open, close or resume. After a full exit reopen an EPUB to resume processing. There is no always-on service. Disabling the switch pauses the queue. An already dispatched write cannot be recalled.
+- Keep `/sdcard/koreader/settings/go7-close-queue.json` private. It contains paths, positions and timestamps but no passwords or API keys. The log distinguishes `queue saved`, `queue verified` and `queue conflict`.
 
 ## Built-in EPUB Guard 3.1
 
@@ -46,7 +56,7 @@ Android can disable a cached app’s wake lock. A short-lived foreground service
 
 1. **Back up your reading data.** Save the book's `.sdr` folder, including its position and annotations. Use the same EPUB file and the same CrossPoint account on both devices.
 2. In KOReader, open **Tools → Progress sync**. Set the custom server to `https://sync.crosspointreader.com`, sign in, select binary document matching and **turn off built-in automatic sync**. Fully quit KOReader.
-3. Install the APK and open **GO7 Cover Sync**. Check for **Подпись KOReader проверена** (KOReader signature verified). Enable **Управление из KOReader** (allow control from KOReader). Enable **Wi-Fi по требованию** (Wi-Fi on demand, enabled by default). To connect when closing the cover, turn on **Wi-Fi при засыпании**. For optional background pulls, turn on **Автозагрузка при открытии**. If Android blocks the install or the app cannot verify KOReader, stop here.
+3. Install the APK and open **GO7 Cover Sync**. Check for **Подпись KOReader проверена** (KOReader signature verified). Enable **Управление из KOReader** (allow control from KOReader). Enable **Wi-Fi по требованию** (Wi-Fi on demand, enabled by default). To connect when closing the cover, turn on **Wi-Fi при засыпании**. For sync on book close enable **Отправлять при закрытии книги**. For optional background pulls, turn on **Автозагрузка при открытии**. If Android blocks the install or the app cannot verify KOReader, stop here.
 4. In the BOOX Apps screen, open Freeze Settings and exclude **GO7 Cover Sync** from freezing. In **Settings → Power → Wi-Fi status during sleep**, select **Disconnect**. This setting also applies when upgrading from 0.2.
 5. Copy only `2-go7-cover-sync.lua` to `/sdcard/koreader/patches/`. Create the folder if needed. Move any standalone `2-kosync-epub-guard.lua` outside this folder. Move any old `2-go7-sleep-sync.lua`, `go7-cover.test` or `go7-cover.test.used` out of this folder. The files under [tests](tests/) are for development.
 6. Connect to Wi-Fi and restart KOReader. Open an EPUB with a known position on CrossPoint. If the other reader has the latest progress, **pull it manually first**. The guarded push needs an existing server position. For a new book, use **Compare progress**, verify the local position and choose **Upload local progress** to create the first record.
@@ -79,7 +89,7 @@ With **Wi-Fi при засыпании** enabled and Wi-Fi off, the helper arms 
 | Server and local positions match | Skip the duplicate upload and switch Wi-Fi off |
 | Local reading advanced and the server still matches the starting position | Push once. Check HTTP 200, the document ID and the server timestamp before switching Wi-Fi off |
 | Server moved, local position moved backwards, request failed or upload unconfirmed | Skip unsafe writes. Release temporary Wi-Fi immediately. For a pre-existing connection, schedule shutdown **15 seconds after the attempt ends**. Waking early cancels the timer |
-| Library, home screen or ordinary app switch | Return Wi-Fi management to ONYX. Switching apps alone does not upload progress |
+| Library, home screen or ordinary app switch | ONYX manages sleep outside a book. A pending close upload can temporarily connect in the library. Switching apps alone does not enqueue a new position |
 
 The starting position comes from the open book, the last confirmed push or an exact manual pull. The patch compares the document and text position, including the EPUB XPointer. It also runs on power-button sleep and screen timeout. A server check and a write are separate operations. Avoid syncing from two devices simultaneously.
 
