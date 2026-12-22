@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 -- Includes EPUB Guard 3.1, derived from KOReader contributors' plugins/kosync.koplugin/main.lua.
--- GO7 Cover Sync 1.2 (experimental). KOReader Android / EPUB / CrossPoint.
+-- GO7 Cover Sync 1.2.1 (experimental). KOReader Android / EPUB / CrossPoint.
 -- Close sync requires companion 1.2. Keep ONYX sleep Wi-Fi and KOReader auto-sync off.
 local ok, android = pcall(require, "android")
 if not ok or android.app.activity.sdkVersion < 29 then return end
@@ -143,10 +143,17 @@ local function verifiedId(p)
     return nil, "Не удалось подтвердить ID книги по файлу EPUB. Синхронизация отменена."
 end
 
+-- An anchor belongs to the account that opened the reader. A sign-in
+-- change requires reopening the book before automatic transfers resume.
+local function sameSession(p)
+    local s = p.go7_session
+    return not s or (p.settings.username == s.username and p.device_id == s.device)
+end
+
 local function snapshot(p)
     local d,s=p.ui and p.ui.document,p.settings
     if not d or not p.ui.rolling or not d.file:lower():match("%.epub$") or UI.looper
-        or s.auto_sync or not s.username or not s.userkey or not p.device_id
+        or s.auto_sync or not s.username or not s.userkey or not p.device_id or not sameSession(p)
         or (s.custom_server or ""):gsub("/$","")~=host then return end
     local id, reason = verifiedId(p)
     if not id then return nil, reason end
@@ -338,7 +345,7 @@ local queuePath = storage.getSettingsDir and storage:getSettingsDir().."/go7-clo
 local draining
 local function account(p)
     local s = p.settings
-    if not queuePath or not s or s.auto_sync or not s.username or not s.userkey or not p.device_id
+    if not queuePath or not s or s.auto_sync or not s.username or not s.userkey or not p.device_id or not sameSession(p)
         or (s.custom_server or ""):gsub("/$", "") ~= host
         or (s.checksum_method and s.checksum_method ~= 0) then return end
     return require("ffi/sha2").md5(s.username.."\0"..p.device_id)
@@ -377,6 +384,8 @@ local function validRow(key, row, owner)
         and type(row.file) == "string" and row.file:lower():match("%.epub$")
         and type(row.xp) == "string" and #row.xp > 0 and #row.xp <= 4096
         and type(row.base) == "string" and #row.base > 0 and #row.base <= 4096
+        and (row.attempt == nil or (type(row.attempt) == "string"
+            and #row.attempt > 0 and #row.attempt <= 4096 and row.attempt ~= row.base))
         and row.base ~= row.xp and type(row.pct) == "number" and row.pct >= 0 and row.pct <= 1
         and type(row.at) == "number"
 end
@@ -388,7 +397,7 @@ local function entry(p, id)
     if not q then return end
     local key = owner..":"..id
     local row = q.entries[key]
-    if row and not validRow(key, row, owner) then return nil end
+    if row ~= nil and not validRow(key, row, owner) then return nil end
     return row, q, key
 end
 
@@ -427,9 +436,20 @@ function Queue.capture(p)
         if old then Queue.clear(p, pos.id) end
         return log("queue unchanged or backward")
     end
-    if old and old.xp == pos.xp and old.file == pos.doc.file and old.base == start then return end
+    -- A confirmed pull may be followed by a turn and close before the
+    -- delayed rollback check runs. Its new base supersedes the old conflict.
+    local continuing = old and old.base == start and old.file == pos.doc.file
+        and p.go7_accepted ~= base
+    if continuing and old.xp == pos.xp then return end
+    local attempt = continuing and old.attempt or nil
+    if attempt and (not locate(pos.doc, attempt)
+        or pos.doc:compareXPointers(start, attempt) ~= 1
+        or pos.doc:compareXPointers(attempt, pos.xp) ~= 1) then
+        attempt = nil
+    end
     q.entries[key] = {id=pos.id,file=pos.doc.file,base=start,xp=pos.xp,
-        pct=pos.pct,page=pos.page,at=os.time(),conflict=old and old.conflict or nil}
+        pct=pos.pct,page=pos.page,at=os.time(),attempt=attempt,
+        conflict=old and old.conflict and p.go7_accepted ~= base or nil}
     if not saveQueue(q) then return log("queue save failed") end
     log("queue saved", pos.page)
 end
@@ -459,7 +479,7 @@ local function stillSaved(row)
     return xp == row.xp
 end
 
-function Queue.start(p)
+function Queue.start(p, skipId)
     if draining or not queuePath or not wifi("close_push") or sleeping() then return end
     local owner = account(p)
     if not owner then return end
@@ -467,7 +487,9 @@ function Queue.start(p)
     if not q then return end
     local rows = {}
     for key, row in pairs(q.entries) do
-        if validRow(key, row, owner) and not row.conflict then rows[#rows+1] = row end
+        if validRow(key, row, owner) and not row.conflict and row.id ~= skipId then
+            rows[#rows+1] = row
+        end
     end
     if #rows == 0 then return end
     table.sort(rows, function(a,b) return a.at < b.at end)
@@ -499,9 +521,10 @@ function Queue.start(p)
         local row = rows[t.index]
         if not t.result then
             if not connected() or not wifi("ready") then return Queue.stop("offline") end
-            local current = entry(p,row.id)
+            local current, disk, key = entry(p,row.id)
             if not current or current.xp ~= row.xp or current.base ~= row.base
-                or current.at ~= row.at or current.file ~= row.file or current.conflict then
+                or current.at ~= row.at or current.file ~= row.file or current.conflict
+                or current.attempt ~= row.attempt then
                 return advance("changed")
             end
             if require("util").partialMD5(row.file) ~= row.id then return advance("identity blocked") end
@@ -510,6 +533,13 @@ function Queue.start(p)
                 if not live or (t.phase ~= "verify" and live.xp ~= row.xp) then return advance("reader moved") end
             elseif t.phase == "write" and not stillSaved(row) then
                 return advance("saved position changed")
+            end
+            -- Remember a possible commit even if KOReader dies before the
+            -- ACK. The marker alone never authorizes a later write.
+            if t.phase == "write" and current.attempt ~= row.xp then
+                current.attempt = row.xp
+                if not saveQueue(disk) then return Queue.stop("save failed") end
+                row.attempt = current.attempt
             end
             t.result, t.dispose = worker(p, row.id, t.phase == "write" and row or nil)
             if not t.result then return Queue.stop("worker unavailable") end
@@ -531,7 +561,8 @@ function Queue.start(p)
         if not r then return advance("unavailable") end
         local current, disk, key = entry(p, row.id)
         if not current or current.xp ~= row.xp or current.base ~= row.base
-            or current.at ~= row.at then return advance("changed") end
+            or current.at ~= row.at or current.file ~= row.file or current.conflict
+            or current.attempt ~= row.attempt then return advance("changed") end
         if r.xp == row.xp then
             disk.entries[key] = nil
             if not saveQueue(disk) then return Queue.stop("save failed") end
@@ -541,6 +572,19 @@ function Queue.start(p)
                 p.go7_anchor = {doc=a.doc,id=row.id,xp=row.xp,page=locate(a.doc,row.xp)}
             end
             return advance(t.phase and "verified" or "already synced")
+        end
+        -- Only a fresh read from this device at the exact interrupted
+        -- target can confirm an intermediate step toward the new target.
+        if not t.phase and r.own and row.attempt == r.xp and r.xp ~= row.base
+            and r.pct <= row.pct then
+            current.base, current.attempt = r.xp, nil
+            if not saveQueue(disk) then return Queue.stop("save failed") end
+            row.base, row.attempt = r.xp, nil
+            local a = p.go7_anchor
+            if not p.go7_closed and a and a.id == row.id then
+                p.go7_anchor = {doc=a.doc,id=row.id,xp=row.base,page=locate(a.doc,row.base)}
+            end
+            log("queue intermediate verified", row.page)
         end
         if r.xp ~= row.base then
             current.conflict = true
@@ -597,7 +641,7 @@ local function moveGuarded(p, doc, r, active, quiet, strict)
     local before, saved = rolling.current_page, rolling.xpointer
     local scroll = p.view and p.view.view_mode == "scroll"
     local count = doc:getPageCount()
-    local previous = p.go7_anchor
+    local previous, accepted = p.go7_anchor, p.go7_accepted
     local function valid()
         return active() and doc:getPageCount() == count
     end
@@ -605,7 +649,7 @@ local function moveGuarded(p, doc, r, active, quiet, strict)
         if not valid() then return end
         if locate(doc, saved, scroll) == before then navigate(p, saved)
         elseif before then navigate(p, nil, before) end
-        p.go7_anchor = previous
+        p.go7_anchor, p.go7_accepted = previous, accepted
         guardLog("rollback="..tostring(rolling.current_page))
         if not quiet then message(text) end
     end
@@ -622,6 +666,9 @@ local function moveGuarded(p, doc, r, active, quiet, strict)
         or (strict and not same(now, r)) then
         rollback("Переход не подтверждён. Проверьте текущую страницу.")
         return false
+    end
+    if r.kind == "exact" and p.go7_anchor and p.go7_anchor.xp == r.xp then
+        p.go7_accepted = p.go7_anchor
     end
     UI:scheduleIn(1.5, function()
         if not valid() or rolling.xpointer ~= r.xp then return end
@@ -642,7 +689,7 @@ local function installGuard(plugin)
     local original = plugin.getProgress
     if plugin._epub_pull_guard or not original or not plugin.syncToProgress then return end
     plugin._epub_pull_guard = true
-    guardLog("GO7 1.2 attached")
+    guardLog("GO7 1.2.1 attached")
     function plugin:getProgress(ensure, interactive)
         local doc = self.ui and self.ui.document
         if not interactive or not doc or not doc.file or not doc.file:lower():match("%.epub$")
@@ -660,7 +707,7 @@ local function installGuard(plugin)
         local function unchanged()
             return active() and self.ui.rolling.xpointer == xp and self.ui.rolling.current_page == page
         end
-        guardLog("GO7 1.2 manual pull", true)
+        guardLog("GO7 1.2.1 manual pull", true)
         if ensure and require("ui/network/manager"):willRerunWhenOnline(function()
             if unchanged() then self:getProgress(true, true) end
         end) then return end
@@ -923,6 +970,12 @@ local function transfers(p)
         if ticket.dialog then UI:close(ticket.dialog) end
         if ticket.wait then UI:close(ticket.wait) end
         log(ticket.auto and "auto end" or "manual end", reason, ok)
+        -- Resume unrelated books, but never retry a cancelled or unconfirmed
+        -- manual action on the current book. A dialog selection starts a new job.
+        if not ticket.auto and reason ~= "suspend" and reason ~= "close"
+            and reason ~= "local" and reason ~= "server" then
+            safe(Queue.start)(p, ticket.pos.id)
+        end
         return not ticket.auto, temporary
     end
     addActions(p, function() return job ~= nil or draining ~= nil end)
@@ -939,20 +992,21 @@ local function transfers(p)
             log("manual already synced")
             return "Позиции совпадают."
         end
-        if not same(remote, p.go7_anchor) or pos.doc:compareXPointers(remote.xp, pos.xp) ~= 1 then
+        local pending = entry(p, pos.id)
+        if (pending and pending.conflict and p.go7_accepted ~= p.go7_anchor)
+            or not same(remote, p.go7_anchor) or pos.doc:compareXPointers(remote.xp, pos.xp) ~= 1 then
             log("manual conflict")
             return "Позиции расходятся. Прогресс на сервере сохранён."
         end
         if not wifi("demand") or not wifi("ready") then return "Отправка отменена." end
-        local stamp = push(p, pos)
-        if not stamp then return "Нет подтверждения. Сверьте прогресс перед повтором." end
-        if entry(p, pos.id) then
-            local check = read(p, pos)
-            if not same(check, pos) then return "Нет подтверждения. Сверьте прогресс перед повтором." end
-            safe(Queue.clear)(p, pos.id)
+        pcall(push, p, pos) -- A timeout can occur after the server commits.
+        local check = connected() and not sleeping() and same(pos, snapshot(p)) and read(p, pos)
+        if not check or not same(check, pos) then
+            return "Нет подтверждения. Сверьте прогресс перед повтором."
         end
+        safe(Queue.clear)(p, pos.id)
         p.go7_anchor = pos
-        watermark(pos.id, stamp)
+        watermark(pos.id, check.stamp)
         return "Прогресс отправлен."
     end
 
@@ -1106,7 +1160,12 @@ local function transfers(p)
     local function autoStart(trigger)
         if job then return end
         -- Never replace an unsent local change with an automatic pull.
-        if p.go7_anchor and entry(p, p.go7_anchor.id) then
+        local pending, disk
+        if p.go7_anchor and queuePath then
+            pending, disk = entry(p, p.go7_anchor.id)
+            if not disk then return log("auto deferred for unreadable queue") end
+        end
+        if pending then
             log("auto deferred for queue")
         elseif wifi("auto_pull") then
             start("auto", trigger)
@@ -1118,7 +1177,9 @@ local function transfers(p)
     local function moved(page, offset)
         if p.go7_applying or (job and job.applying) then return end
         if job and (job.auto or job.compare) and (page ~= job.pos.page or (offset and offset ~= job.pos.offset)) then
+            local auto = job.auto
             finish("moved")
+            if auto then safe(Queue.start)(p) end
         end
         if page and page ~= p.go7_page then
             if p.go7_page then p.go7_last_move = os.time() end
@@ -1225,11 +1286,12 @@ local function attach(p)
     end
     local function prepare()
         restore()
+        p.go7_session={username=p.settings.username,device=p.device_id}
         p.go7_anchor=snapshot(p)
         if not p.go7_anchor then return log("ineligible") end
         enter()
         if not wifi("ready") then log("helper disabled, missing or Wi-Fi off") end
-        log(test and "test" or "ready",p.go7_anchor.page,"v1.2")
+        log(test and "test" or "ready",p.go7_anchor.page,"v1.2.1")
         if not test then safe(Queue.restore)(p, p.go7_anchor) end
         if active and autoStart then autoStart("open") end
         if not test or not exists(testfile) or exists(testfile..".used") then return end
@@ -1338,21 +1400,18 @@ local function attach(p)
             end
             task.result, task.dispose = nil, nil
             if task.write then
-                if not r or not r.ack then return endSleep("unconfirmed") end
-                if test then
-                    verify=r.ack
-                elseif entry(p,pos.id) then
-                    -- A queued book may have advanced since reopening. Verify
-                    -- the new target before retiring its previous snapshot.
+                if not test then
+                    -- A successful response may represent an ignored write,
+                    -- and a lost response may represent a committed write.
                     task.write, task.checking = nil, true
                     return 0.1
-                else
-                    watermark(pos.id,r.ack)
                 end
+                if not r or not r.ack then return endSleep("unconfirmed") end
+                verify=r.ack
                 p.go7_anchor=pos
                 return complete()
             end
-            if timeout and not task.retried then
+            if timeout and not task.retried and not task.checking then
                 task.retried=true
                 log("sleep GET retry")
                 return 1
@@ -1365,10 +1424,14 @@ local function attach(p)
                 p.go7_anchor=pos
                 safe(Queue.clear)(p, pos.id)
                 if task.checking then watermark(pos.id,r.stamp) end
-                log(task.checking and "queue sleep verified" or "already synced")
+                log(task.checking and "sleep verified" or "already synced")
                 return complete()
             end
-            if task.checking then return endSleep("queue sleep unconfirmed") end
+            if task.checking then return endSleep("sleep unconfirmed") end
+            local pending = not test and entry(p,pos.id)
+            if pending and pending.conflict and p.go7_accepted ~= p.go7_anchor then
+                return endSleep("queue needs comparison")
+            end
             if not same(p.go7_anchor,r) or (test and (not same(pos,r)
                 or math.abs(pos.pct-r.pct)>=0.01)) then return endSleep("skip conflict") end
             -- Only one PUT, after checking the session, position and radio again.
@@ -1386,7 +1449,8 @@ local function attach(p)
     end
     p.onSuspend=safe(function()
         if closed or suspended then return end
-        local loan = draining and draining.borrowed
+        -- A successful borrow can also mean Wi-Fi was already on.
+        local loan = draining and draining.borrowed and wifi("temporary")
         Queue.stop("suspend")
         local interrupted, releasing
         if cancel then interrupted, releasing = cancel("suspend") end

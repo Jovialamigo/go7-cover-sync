@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 1.2
+# Build and test GO7 Cover Sync 1.2.1
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -30,6 +30,14 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 ```
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
+
+## Version 1.2.1
+
+The companion uses version code 13. The Android changes are limited to the manifest and displayed version. The Lua fixes also work with companion 1.2.
+
+The full local suite passed 245 checks, including 50 queue cases. All 224 Lua checks also passed on a BOOX Go 7 in an isolated LuaJIT process with simulated KOReader, network and Android interfaces. These tests use no production account. Earlier integration checks with the 1.2 companion and a pre-release Lua patch used a simulated server in KOReader. They exercised Wi-Fi switching, loss of confirmation, rapid book changes and ADB-triggered sleep and wake.
+
+To reproduce the regression checks, run `bash tests/run.sh`. The queue tests interrupt the transfer at each scheduler boundary, simulate a successful HTTP response with an unchanged server position, and reject a conflicting or inconsistent intermediate position. Check that the selected book is never silently retried by a cancelled manual action. For a sleep upload, look for `sleep verified` after the readback.
 
 ## Version 1.2
 

@@ -1,10 +1,19 @@
-# GO7 Cover Sync 1.2
+# GO7 Cover Sync 1.2.1
 
 [Инструкция на русском](README.ru.md) · [Build and test](BUILD.md)
 
-[APK 1.2](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2/GO7-CoverSync.apk) · [Lua 1.2](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2/SHA256SUMS)
+[APK 1.2.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2.1/GO7-CoverSync.apk) · [Lua 1.2.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2.1/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2.1/SHA256SUMS)
 
-**Update both components to 1.2 to enable sync on book close.** Back up the book sidecars and patch. Quit KOReader, install the signed APK over the previous version and replace `2-go7-cover-sync.lua`. Move any standalone `2-kosync-epub-guard.lua` outside the patches folder. Existing gestures remain intact.
+**Upgrading from 1.2.** Only the Lua patch needs replacing. APK 1.2.1 updates the version number and keeps the same functionality. Upgrade both files if coming from 1.1 or earlier.
+
+Back up the book sidecars, existing patch and queue file if present. Quit KOReader. Install the signed APK over the previous version if needed. Replace `/sdcard/koreader/patches/2-go7-cover-sync.lua` and restart KOReader. Move any standalone `2-kosync-epub-guard.lua` outside the patches folder. Existing gestures remain intact.
+
+## Fixes in 1.2.1
+
+- Turning a page immediately or starting a manual sync in the next book lets queued uploads for other books resume.
+- Sleep sync and on-demand manual uploads read back the exact position. An HTTP 200 response alone cannot confirm a write.
+- After an interrupted upload, a fresh read can confirm an intermediate position from this BOOX and allow further progress to sync. Use **Compare progress** for unexpected changes.
+- An unreadable queue pauses automatic pulls. Back up the file and compare manually. Reopen the book after switching accounts.
 
 ## Sync on book close
 
@@ -93,7 +102,7 @@ With **Wi-Fi при засыпании** enabled and Wi-Fi off, the helper arms 
 
 The starting position comes from the open book, the last confirmed push or an exact manual pull. The patch compares the document and text position, including the EPUB XPointer. It also runs on power-button sleep and screen timeout. A server check and a write are separate operations. Avoid syncing from two devices simultaneously.
 
-**Wi-Fi switching off does not prove a successful upload.** Look for `HTTP 200 ack` with a numeric timestamp. The timer never retries an upload. If a response was lost, check the server before pushing manually. A missing or incompatible position may require manual intervention.
+**Wi-Fi switching off does not prove a successful upload.** Look for `sleep verified` after the server readback, or `already synced` if no upload was needed. The timer never retries an upload. If a response was lost, check the server before pushing manually. A missing or incompatible position may require manual intervention.
 
 ## Permissions and limits
 
