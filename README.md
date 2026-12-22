@@ -1,12 +1,18 @@
-# GO7 Cover Sync 1.2.1
+# GO7 Cover Sync 1.2.2
 
 [Инструкция на русском](README.ru.md) · [Build and test](BUILD.md)
 
-[APK 1.2.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2.1/GO7-CoverSync.apk) · [Lua 1.2.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2.1/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2.1/SHA256SUMS)
+[APK 1.2.2](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2.2/GO7-CoverSync.apk) · [Lua 1.2.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2.2/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.2.2/SHA256SUMS)
 
-**Upgrading from 1.2.** Only the Lua patch needs replacing. APK 1.2.1 updates the version number and keeps the same functionality. Upgrade both files if coming from 1.1 or earlier.
+**Upgrading from 1.2.1.** Install the signed `GO7-CoverSync.apk` over the existing app to preserve your settings. This release includes the same Lua 1.2.1 patch. You can leave it in place.
 
-Back up the book sidecars, existing patch and queue file if present. Quit KOReader. Install the signed APK over the previous version if needed. Replace `/sdcard/koreader/patches/2-go7-cover-sync.lua` and restart KOReader. Move any standalone `2-kosync-epub-guard.lua` outside the patches folder. Existing gestures remain intact.
+**New installation or upgrade from 1.2 or earlier.** Use both files. Back up the book sidecars, existing patch and queue file if present. Follow the [installation steps](#install).
+
+## Settings help in 1.2.2
+
+Each of the five switches has a short description. Tap **?** for an example and an explanation of what happens when you turn the option off. Opening help leaves the switch unchanged.
+
+For example, **Отправлять при закрытии книги** applies when returning to the library or switching books. **Wi-Fi при засыпании** allows a temporary connection when the cover closes with a book open.
 
 ## Fixes in 1.2.1
 
@@ -17,7 +23,7 @@ Back up the book sidecars, existing patch and queue file if present. Quit KORead
 
 ## Sync on book close
 
-Enable **Управление из KOReader** and **Отправлять при закрытии книги** in the companion. This new option defaults to off. Enable **Wi-Fi по требованию** to connect temporarily. Otherwise the queue needs Wi-Fi already on. Sleep sync has separate controls.
+Enable **Управление из KOReader** and **Отправлять при закрытии книги** in the companion. This option defaults to off. Enable **Wi-Fi по требованию** to connect temporarily. Otherwise the queue needs Wi-Fi already on. Sleep sync has separate controls.
 
 - Closing a book or switching to another saves forward progress before the reader unloads the EPUB. Network operations run asynchronously. A new book needs an initial CrossPoint position created through Compare.
 - The queue retains one target per account and book across restarts. Further offline reading updates the target while preserving its original base. Returning to or behind the base cancels that pending advance. Use Compare for deliberate rewinds.
@@ -65,7 +71,7 @@ Android can disable a cached app’s wake lock. A short-lived foreground service
 
 1. **Back up your reading data.** Save the book's `.sdr` folder, including its position and annotations. Use the same EPUB file and the same CrossPoint account on both devices.
 2. In KOReader, open **Tools → Progress sync**. Set the custom server to `https://sync.crosspointreader.com`, sign in, select binary document matching and **turn off built-in automatic sync**. Fully quit KOReader.
-3. Install the APK and open **GO7 Cover Sync**. Check for **Подпись KOReader проверена** (KOReader signature verified). Enable **Управление из KOReader** (allow control from KOReader). Enable **Wi-Fi по требованию** (Wi-Fi on demand, enabled by default). To connect when closing the cover, turn on **Wi-Fi при засыпании**. For sync on book close enable **Отправлять при закрытии книги**. For optional background pulls, turn on **Автозагрузка при открытии**. If Android blocks the install or the app cannot verify KOReader, stop here.
+3. Install the APK and open **GO7 Cover Sync**. Check for **KOReader проверен** (KOReader signature verified). Enable **Управление из KOReader** (allow control from KOReader). Enable **Wi-Fi по требованию** (Wi-Fi on demand, enabled by default). To connect when closing the cover, turn on **Wi-Fi при засыпании**. For sync on book close enable **Отправлять при закрытии книги**. For optional background pulls, turn on **Автозагрузка при открытии**. If Android blocks the install or the app cannot verify KOReader, stop here.
 4. In the BOOX Apps screen, open Freeze Settings and exclude **GO7 Cover Sync** from freezing. In **Settings → Power → Wi-Fi status during sleep**, select **Disconnect**. This setting also applies when upgrading from 0.2.
 5. Copy only `2-go7-cover-sync.lua` to `/sdcard/koreader/patches/`. Create the folder if needed. Move any standalone `2-kosync-epub-guard.lua` outside this folder. Move any old `2-go7-sleep-sync.lua`, `go7-cover.test` or `go7-cover.test.used` out of this folder. The files under [tests](tests/) are for development.
 6. Connect to Wi-Fi and restart KOReader. Open an EPUB with a known position on CrossPoint. If the other reader has the latest progress, **pull it manually first**. The guarded push needs an existing server position. For a new book, use **Compare progress**, verify the local position and choose **Upload local progress** to create the first record.

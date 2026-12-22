@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 1.2.1
+# Build and test GO7 Cover Sync 1.2.2
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -30,6 +30,14 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 ```
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
+
+## Version 1.2.2
+
+The Android companion uses version code 14 and target SDK 28. The release includes the unchanged Lua 1.2.1 patch. Its version string in the KOReader log is expected to remain at 1.2.1.
+
+To check the interface, record the five switch states and install the signed APK over 1.2.1. Tap **?** beside each switch, check that the title matches the selected setting and dismiss with **Понятно**. Reopen the app and compare the switch states. The Wi-Fi test button changes the actual radio state and is unnecessary for this check.
+
+On BOOX Go 7 at 1264 × 1680, 300 dpi and font scale 0.85, all five summaries fit on one screen. All five dialogs showed the full help text, and the settings survived the update and the help checks. The local suite passed all 245 checks.
 
 ## Version 1.2.1
 

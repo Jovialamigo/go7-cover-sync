@@ -1,13 +1,17 @@
 package local.go7.sleepwifi
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
@@ -55,6 +59,63 @@ class MainActivity : Activity() {
         divider.layoutParams.height = dp(1)
     }
 
+    private fun setting(
+        key: String, title: String, summary: String, explanation: String,
+        defaultOn: Boolean = false, onChange: ((Boolean) -> Unit)? = null
+    ): Switch {
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val toggle = Switch(this).apply {
+            contentDescription = title
+            minHeight = dp(48)
+            minWidth = dp(48)
+            isChecked = pref.getBoolean(key, defaultOn)
+            setOnCheckedChangeListener { _, checked ->
+                pref.edit().putBoolean(key, checked).commit()
+                onChange?.invoke(checked)
+            }
+        }
+        val label = TextView(this).apply {
+            text = title
+            setTextColor(Color.BLACK)
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            minHeight = dp(48)
+            gravity = Gravity.CENTER_VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setOnClickListener { if (toggle.isEnabled) toggle.performClick() }
+        }
+        // Help stays available even when the main switch disables the other controls.
+        val help = Button(this).apply {
+            text = "?"
+            contentDescription = "Справка. $title"
+            setTextColor(Color.BLACK)
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            stateListAnimator = null
+            val circle = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.WHITE)
+                setStroke(dp(1), Color.BLACK)
+            }
+            background = InsetDrawable(circle, dp(10))
+            setPadding(0, 0, 0, 0)
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(title)
+                    .setMessage(explanation)
+                    .setPositiveButton("Понятно", null)
+                    .show()
+            }
+        }
+        row.addView(label, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(help, dp(48), dp(48))
+        row.addView(toggle)
+        add(row, 6)
+        line(summary, 15, 0)
+        return toggle
+    }
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         wifi = applicationContext.getSystemService(WifiManager::class.java)
@@ -67,76 +128,57 @@ class MainActivity : Activity() {
         }
         scroll.addView(stack)
         setContentView(scroll)
-        line("BOOX GO 7   /   KOREADER                            1.2.1", 12, 0, true)
-        line("GO7 Cover Sync", 28, 9, true)
-        status = line("", 16, 6)
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        line("BOOX GO 7   /   KOREADER   •   $version", 12, 0, true)
+        line("GO7 Cover Sync", 28, 8, true)
+        status = line("", 16, 5)
         rule()
-        permit = Switch(this).apply {
-            text = "Управление из KOReader"
-            setTextColor(Color.BLACK)
-            textSize = 17f
-            minHeight = dp(48)
-            isChecked = pref.getBoolean("enabled", false)
-            setOnCheckedChangeListener { _, checked ->
-                pref.edit().putBoolean("enabled", checked).commit()
-                if (!checked) WifiProvider.execute(applicationContext, "leave", 0)
-                refresh()
-            }
+        permit = setting(
+            "enabled", "Управление из KOReader",
+            "Главный переключатель. Разрешает KOReader управлять Wi-Fi и синхронизировать прогресс при засыпании.",
+            "Включите, чтобы пользоваться остальными настройками и управлять Wi-Fi жестами в KOReader. Нужен Lua-патч GO7 Cover Sync.\n\n" +
+                "Если выключить, автоматические действия GO7 остановятся. Положения остальных переключателей сохранятся.\n\n" +
+                "С CrossPoint связывается сам KOReader. Приложение GO7 не читает книги и не получает пароль."
+        ) { checked ->
+            if (!checked) WifiProvider.execute(applicationContext, "leave", 0)
+            refresh()
         }
-        add(permit, 6)
-        demand = Switch(this).apply {
-            text = "Wi-Fi по требованию"
-            setTextColor(Color.BLACK)
-            textSize = 17f
-            minHeight = dp(48)
-            isChecked = pref.getBoolean("demand", true)
-            setOnCheckedChangeListener { _, checked ->
-                pref.edit().putBoolean("demand", checked).commit()
-                if (!checked) WifiProvider.execute(applicationContext, "finish", 0)
-            }
+        demand = setting(
+            "demand", "Wi-Fi по требованию",
+            "Пока BOOX не спит, KOReader включит Wi-Fi на время синхронизации. Если сеть уже включена, она останется включённой.",
+            "Например, вы читаете без сети и выбираете «Сравнить прогресс». BOOX подключится к знакомой сети и выключит Wi-Fi после проверки.\n\n" +
+                "Это работает и для ручной синхронизации, автозагрузки и отправки при выходе из книги.\n\n" +
+                "Если выключить, для этих действий понадобится уже включённый Wi-Fi. Подключение при закрытии обложки настраивается отдельно.",
+            defaultOn = true
+        ) { checked ->
+            if (!checked) WifiProvider.execute(applicationContext, "finish", 0)
         }
-        add(demand, 0)
-        line("Временно включать Wi-Fi для ручной синхронизации, автозагрузки и отправки при закрытии книги.", 14, 0)
-        pull = Switch(this).apply {
-            text = "Автозагрузка при открытии"
-            setTextColor(Color.BLACK)
-            textSize = 17f
-            minHeight = dp(48)
-            isChecked = pref.getBoolean("auto_pull", false)
-            setOnCheckedChangeListener { _, checked ->
-                pref.edit().putBoolean("auto_pull", checked).commit()
-            }
+        pull = setting(
+            "auto_pull", "Автозагрузка при открытии",
+            "Если вы прочитали дальше на другом устройстве, BOOX перейдёт к этому месту при открытии книги или пробуждении.",
+            "Например, вы продолжили чтение на другом устройстве и отправили прогресс на CrossPoint. Когда вы откроете этот EPUB на BOOX или разбудите читалку с открытой книгой, KOReader проверит позицию.\n\n" +
+                "Автозагрузка переносит только вперёд. Если вы уже перелистнули страницу, переход отменяется.\n\n" +
+                "Выключите, если хотите выбирать позицию вручную через «Сравнить прогресс». Отправка с BOOX продолжит работать."
+        )
+        closePush = setting(
+            "close_push", "Отправлять при закрытии книги",
+            "При выходе в библиотеку или смене книги KOReader отправит прогресс на CrossPoint. Без сети сохранит его в очереди.",
+            "Например, вы вышли из первой книги и сразу открыли вторую. Если вы продвинулись вперёд, KOReader отправит позицию первой книги в фоне.\n\n" +
+                "Без сети запись сохранится для следующей попытки. Если на CrossPoint уже другое место, откройте книгу и выберите «Сравнить прогресс».\n\n" +
+                "Если выключить, очередь приостановится. Отправка при закрытии обложки работает отдельно."
+        )
+        sleepWifi = setting(
+            "sleep_wifi", "Wi-Fi при засыпании",
+            "Если закрыть обложку с открытой книгой, BOOX временно включит Wi-Fi для отправки прогресса. При включённой сети отправка работает и без этой опции.",
+            "Если Wi-Fi выключен, BOOX включит его при засыпании, сверит прогресс с CrossPoint и после обмена снова выключит Wi-Fi. Это работает при закрытии обложки, по кнопке питания и по таймеру сна.\n\n" +
+                "Если выключить эту настройку, отправка перед сном будет работать только с уже включённым Wi-Fi. Такую сеть BOOX отключит на время сна и восстановит при пробуждении.\n\n" +
+                "В настройках питания ONYX выберите «Состояние Wi-Fi в спящем режиме → Отключить»."
+        ) { checked ->
+            if (!checked) WifiProvider.execute(applicationContext, "sleep_finish", 0)
         }
-        add(pull, 6)
-        line("При открытии EPUB и пробуждении перейти к более позднему месту с другого устройства. Ошибки не прерывают чтение.", 14, 0)
-        closePush = Switch(this).apply {
-            text = "Отправлять при закрытии книги"
-            setTextColor(Color.BLACK)
-            textSize = 17f
-            minHeight = dp(48)
-            isChecked = pref.getBoolean("close_push", false)
-            setOnCheckedChangeListener { _, checked ->
-                pref.edit().putBoolean("close_push", checked).commit()
-            }
-        }
-        add(closePush, 6)
-        line("При выходе в библиотеку или смене книги сохранить прогресс и отправить его на CrossPoint. Без сети позиция останется в очереди. Выключение приостанавливает очередь.", 14, 0)
-        sleepWifi = Switch(this).apply {
-            text = "Wi-Fi при засыпании"
-            setTextColor(Color.BLACK)
-            textSize = 17f
-            minHeight = dp(48)
-            isChecked = pref.getBoolean("sleep_wifi", false)
-            setOnCheckedChangeListener { _, checked ->
-                pref.edit().putBoolean("sleep_wifi", checked).commit()
-                if (!checked) WifiProvider.execute(applicationContext, "sleep_finish", 0)
-            }
-        }
-        add(sleepWifi, 6)
-        line("Если Wi-Fi выключен, подключиться при закрытии обложки, сверить и отправить прогресс, затем выключить Wi-Fi. Работает и при засыпании по кнопке или таймеру.", 14, 0)
-        line("При подключённой сети отправка работает в обоих режимах. В настройках сна ONYX выберите «Отключить».", 14, 8)
         rule()
         line("Проверка Wi-Fi", 18, 16, true)
+        line("Тест выключит Wi-Fi на всём BOOX на 4 секунды и включит обратно. Прогресс не отправляется.", 15, 5)
         detail = line("", 15, 5)
         test = Button(this).apply {
             isAllCaps = false
@@ -155,9 +197,10 @@ class MainActivity : Activity() {
         }
         add(test, 12)
         rule()
-        line("Последний цикл сна", 17, 15, true)
+        line("Wi-Fi во время последнего сна", 18, 15, true)
+        line("Здесь видны команды Wi-Fi. Чтобы проверить, сохранилось ли место на CrossPoint, выберите «Сравнить прогресс» в KOReader.", 15, 5)
         history = line("", 15, 6)
-        line("При засыпании служба синхронизации удерживает процессор активным до 55 секунд. После обмена служба останавливается. Экран остаётся выключенным. Нет доступа к интернету, файлам и аккаунту.", 13, 18)
+        line("При засыпании GO7 даёт KOReader до 55 секунд на синхронизацию с выключенным экраном. После обмена служба останавливается.", 14, 14)
     }
 
     @Suppress("DEPRECATION")
@@ -173,9 +216,9 @@ class MainActivity : Activity() {
         val state = wifi?.wifiState
         val on = state == WifiManager.WIFI_STATE_ENABLED
         val off = state == WifiManager.WIFI_STATE_DISABLED
-        status.text = (if (paired) "Подпись KOReader проверена" else "Совместимый KOReader не найден") +
-            "\nWi-Fi " + (if (on) "включён" else if (off) "выключен" else "меняет состояние")
-        test.text = if (testing) "Проверка…" else if (off) "Включить Wi-Fi" else "Выключить на 4 секунды"
+        status.text = (if (paired) "KOReader проверен" else "Совместимый KOReader не найден") +
+            "   •   Wi-Fi " + (if (on) "включён" else if (off) "выключен" else "меняет состояние")
+        test.text = if (testing) "Проверка…" else if (off) "Включить Wi-Fi для проверки" else "Проверить Wi-Fi"
         test.isEnabled = !testing && (on||off)
         history.text = pref.getString("off","Команд пока не было.") + "\n" + pref.getString("wake","")
     }
@@ -212,7 +255,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        detail.text = pref.getString("test","На 4 секунды прервётся связь на всём устройстве. Книги и прогресс не затрагиваются.")
+        detail.text = pref.getString("test", "")
         refresh()
         uiHandler.postDelayed(::refresh, 2500)
     }
