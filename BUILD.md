@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 1.3
+# Build and test GO7 Cover Sync 1.3.1
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -30,6 +30,18 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 ```
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
+
+## Version 1.3.1
+
+The patch reports `v1.3.1` in the GO7 log. Use the existing Android 1.3 companion (version code 15). No Android changes are required.
+
+For a device regression test use an isolated EPUB with a page starting at an empty anchor immediately before a heading. Supply a simulated fresh remote address farther ahead. On open and wake, check that changing from the first heading character to that anchor allows a forward pull. Repeat with distinct offsets in one paragraph on one page. After both sides move the dialog should appear and no write should occur before a choice. Also verify that missing engine support, unrelated saved bases and pending conflicts retain strict checks.
+
+For both automatic conflicts and manual comparisons, tap the heading, page and whitespace within each position. The gap between positions must ignore taps. Check an empty remote, an exact match, two offsets on one page and a server change after the dialog opens. Verify the newer label with a delayed ReaderRolling XPointer update. An upload must go only to a test account or a simulated server.
+
+For a Wi-Fi regression check, start offline with Wi-Fi on demand enabled. Confirm a single temporary connection spans the initial comparison, selection and server verification. Cancel and sleep should release it. Leave the conflict open past the 60-second Android deadline and check that a late choice reconnects and rereads the server. Repeat with Wi-Fi already on and verify that it stays on.
+
+Run the queue regression tests with an offline close and uploads disabled, then change the remote position before reopening. Check for a conflict without a write. Test a disconnect between comparison and upload, then a disconnect between upload and verification. Only the former needs a new preflight. Check that the queue can reuse the automatic connection and still makes an independent server request before sending.
 
 ## Version 1.3
 

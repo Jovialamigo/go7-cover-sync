@@ -1,10 +1,16 @@
-# GO7 Cover Sync 1.3
+# GO7 Cover Sync 1.3.1
 
 [Инструкция на русском](README.ru.md) · [Build and test](BUILD.md)
 
-[APK 1.3](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3/GO7-CoverSync.apk) · [Lua 1.3](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3/SHA256SUMS)
+[APK 1.3](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3.1/GO7-CoverSync.apk) · [Lua 1.3.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3.1/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3.1/SHA256SUMS)
 
-**Upgrading to 1.3.** Back up book sidecars, your current patch and the queue. Quit KOReader, install the signed APK over the previous app and replace the [Lua patch](2-go7-cover-sync.lua). The new menu requires both 1.3 files. See [installation](#install) and [build instructions](BUILD.md#android-companion).
+**Upgrading from 1.3.** Keep the installed 1.3 APK and settings. Quit KOReader, back up the existing patch, replace `/sdcard/koreader/patches/2-go7-cover-sync.lua` and restart KOReader. When upgrading from earlier versions, also install the signed 1.3 APK.
+
+## Position checks in 1.3.1
+
+In page mode KOReader can save an empty link at the top of the page instead of the first character of the heading. GO7 checks the EPUB structure and verifies that both addresses share a line. This change alone no longer blocks a fresh forward pull or triggers a close or sleep upload.
+
+For automatic pulls, redundant `[1]` indexes are equivalent only when the engine verifies the same character and offset. Different offsets within a paragraph still count as different positions, even on the same page. Automatic uploads and write verification still require exact addresses.
 
 ## Conflicts on open
 
@@ -12,11 +18,13 @@ Turn on **Автозагрузка при открытии** (automatic pulls) t
 
 Opening an EPUB or waking with the book open can now show a comparison when both positions changed since the last match, the outbox conflicts with the server, or a fresh record from another device would move the reader back. A safe forward change on CrossPoint alone still loads automatically.
 
-- **Apply remote progress** opens the server position and clears the book’s pending entry after verification.
-- **Upload local progress** replaces the server position and reads it back.
+- Tapping **Удалённый прогресс** opens the server position and clears the book’s pending entry after verification.
+- Tapping **Локальный прогресс** replaces the server position and reads it back.
 - **Cancel** preserves both positions and any pending entry. The same conflict stays quiet until the data changes. Manual comparison remains available.
 
-GO7 releases temporary Wi-Fi before showing the dialog. After a selection it rechecks the book and both positions. If anything changed, compare again. KOReader stores fingerprints of the last match and dismissal per account and book in `go7_comparison_state`.
+GO7 keeps temporary Wi-Fi on while you choose. Cancel releases the connection immediately. After a selection it rechecks the book and both positions. If anything changed, compare again. GO7 can reconnect once if its temporary connection expires. A disconnect before upload requires a fresh comparison. A disconnect before verification only retries the read.
+
+When close uploads are disabled, GO7 still remembers the starting point of an offline reading session to detect changes on both devices after reopening. This creates no new queue entry. KOReader stores position and dismissal fingerprints per account and book in `go7_comparison_state`.
 
 ## Settings help
 
@@ -45,21 +53,21 @@ Enable **Управление из KOReader** and **Отправлять при 
 
 Manual pulls, comparison and automatic pulls now share the [EPUB Guard](https://github.com/Jovialamigo/koreader-crosspoint-progress-fix) resolver. It preserves valid character offsets, checks the engine immediately and again after 1.5 seconds, and rolls back an unexpected reset to the cover. The delayed check respects subsequent user navigation.
 
-If a character offset is invalid, a verified heading can open at its start. Manual pulls ask before using a paragraph or list item, a distant heading or page 1. Comparison labels the destination on the button. Automatic pulls skip destinations requiring approval. Unresolvable addresses never trigger a jump based on percentage. Guarded uploads still require the exact starting address. After approximate recovery, use Compare to confirm the new local position before resuming automatic uploads.
+If a character offset is invalid, a verified heading can open at its start. Manual pulls ask before using a paragraph or list item, a distant heading or page 1. Comparison shows the destination inside the remote position. Automatic pulls skip destinations requiring approval. Unresolvable addresses never trigger a jump based on percentage. Guarded uploads still require the exact starting address. After approximate recovery, use Compare to confirm the new local position before resuming automatic uploads.
 
 ## Compare progress
 
 With an EPUB open, choose **Gesture manager → gesture → Reader → Сравнить прогресс**. Assign it directly or add it to a quick menu alongside push and pull. The patch leaves existing bindings intact.
 
-The server position comes first, followed by the local BOOX position. Each includes the chapter if available, the page in the BOOX layout and the completion percentage. The remote section shows the source device and local time of the server update. Bold marks the position further into the book. The dialog flags distinct locations on the same page. An exact match offers only Close.
+In either dialog, tap anywhere within a position to choose it. The server position comes first, followed by the local BOOX position. Each includes the chapter if available, the page in the BOOX layout and the completion percentage. The remote section shows the source device and local time of the server update. Bold and **дальше** mark the position further into the book. **Новее** indicates the later update when GO7 observed a page turn to the exact local address and the displayed times differ by at least one minute. Queue timestamps do not determine recency. The dialog flags distinct locations on the same page. An exact match offers only Close.
 
-- **↓ Применить удалённый прогресс** opens the remote location on BOOX, even when earlier or from this BOOX.
-- **↑ Отправить локальный прогресс** replaces the server position with the local position, including a rewind. For an empty record this creates the first entry.
+- Tapping **Удалённый прогресс** (↓ На BOOX) opens the remote location on BOOX, even when earlier or from this BOOX.
+- Tapping **Локальный прогресс** (↑ На CrossPoint) replaces the server position with the local position, including a rewind. For an empty record this creates the first entry.
 - **Отмена** cancels without changing either location.
 
 The patch rechecks the EPUB and both positions after selection and reads back an explicit upload. A concurrent change can still occur between the final read and write. Avoid simultaneous pushes and compare again after any unconfirmed upload. The ordinary sleep path retains its existing conflict checks.
 
-Temporary Wi-Fi is released during the decision and requested again to apply the choice. With Wi-Fi on demand disabled, connect first.
+A comparison, your choice and verification share one temporary connection. Equal positions release it immediately. Android’s 60-second cleanup timer runs from the initial request. If it expires while the dialog is open, choosing a side reconnects and rechecks progress. A pre-existing connection stays on. With Wi-Fi on demand disabled, connect first.
 
 ### EPUB identity check
 
@@ -84,13 +92,13 @@ Android can disable a cached app’s wake lock. A short-lived foreground service
 3. Install the APK and open **GO7 Cover Sync**. Check for **KOReader проверен** (KOReader signature verified). Enable **Управление из KOReader** (allow control from KOReader). Enable **Wi-Fi по требованию** (Wi-Fi on demand, enabled by default). To connect when closing the cover, turn on **Wi-Fi при засыпании**. For sync on book close enable **Отправлять при закрытии книги**. For optional background pulls, turn on **Автозагрузка при открытии**. If Android blocks the install or the app cannot verify KOReader, stop here.
 4. In the BOOX Apps screen, open Freeze Settings and exclude **GO7 Cover Sync** from freezing. In **Settings → Power → Wi-Fi status during sleep**, select **Disconnect**. This setting also applies when upgrading from 0.2.
 5. Copy only `2-go7-cover-sync.lua` to `/sdcard/koreader/patches/`. Create the folder if needed. Move any standalone `2-kosync-epub-guard.lua` outside this folder. Move any old `2-go7-sleep-sync.lua`, `go7-cover.test` or `go7-cover.test.used` out of this folder. The files under [tests](tests/) are for development.
-6. Connect to Wi-Fi and restart KOReader. Open an EPUB with a known position on CrossPoint. If the other reader has the latest progress, **pull it manually first**. The guarded push needs an existing server position. For a new book, use **Compare progress**, verify the local position and choose **Upload local progress** to create the first record.
+6. Connect to Wi-Fi and restart KOReader. Open an EPUB with a known position on CrossPoint. If the other reader has the latest progress, **pull it manually first**. The guarded push needs an existing server position. For a new book, use **Compare progress**, verify the local position and tap **Локальный прогресс** to create the first record.
 
 ## Automatic pulls
 
 Open an EPUB or wake the device with the book open. Switching back from another app does not trigger a pull. With Wi-Fi on demand enabled, the reader can temporarily connect to a saved network. Otherwise it uses an already enabled adapter. Connection setup takes up to about 15 seconds. The server request has a separate timeout and can retry once. Errors stay in the local log.
 
-You can start reading immediately. A page turn, closing the book or putting the device to sleep cancels the pending pull. KOReader moves only to a valid text address farther ahead in the same EPUB. It does not automatically apply records from the same device, known stale timestamps or backward moves. The patch stores the latest confirmed timestamp by document ID in KOReader settings. The first check may have no previous timestamp for comparison.
+You can start reading immediately. A page turn, closing the book or putting the device to sleep cancels the pending pull. KOReader moves only to a valid text address farther ahead in the same EPUB. It does not automatically apply records from the same device, known stale timestamps or backward moves. New confirmed timestamps are stored per account and document. A legacy document timestamp remains a lower bound until a newer match is confirmed. The first check may have no previous timestamp for comparison.
 
 ## Manual sync and gestures
 

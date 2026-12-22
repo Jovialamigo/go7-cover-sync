@@ -63,8 +63,15 @@ package.loaded.dispatcher={registerAction=function() end}
 local j={env={[0]={NewStringUTF=function(_,s) return s end,ExceptionCheck=function() return 0 end}}}
 function j:callObjectMethod(_,method,_,name,op)
     if method~="call" then return {} end
-    if op=="borrow" then temporary=not radio;radio=true end
-    if op=="finish" and temporary then temporary=false;radio=false end
+    if op=="borrow" then
+        assert(not temporary,"duplicate borrow")
+        flags.borrows=(flags.borrows or 0)+1
+        temporary=not radio;radio=true
+    end
+    if op=="finish" and temporary then
+        flags.releases=(flags.releases or 0)+1
+        temporary=false;radio=false
+    end
     if op=="temporary" then return {ok=temporary} end
     if op=="sleeping" then return {ok=not awake and radio} end
     if op=="ready" then return {ok=awake and radio} end
@@ -454,17 +461,7 @@ function ui:close(w)
     if dialog==w then dialog=nil end
     if w.dismiss_callback then w.dismiss_callback() end
 end
-local widget={new=function(_,t) return t end}
-for _,name in ipairs({"textwidget","verticalgroup","verticalspan","linewidget"}) do
-    package.loaded["ui/widget/"..name]=widget
-end
-package.loaded["ui/font"]={getFace=function(_,f) return f end}
-package.loaded["ui/size"]={padding={large=10,default=5},line={thin=1}}
-package.loaded["ui/widget/buttondialog"]={new=function(_,t)
-    function t:getAddedWidgetAvailableWidth() return 900 end
-    function t:addWidget(body) self.body=body end
-    return t
-end}
+assert(loadfile("tests/progress_menu.lua") or loadfile("progress_menu.lua"))()
 package.loaded.Spore={new_from_lua=function(spec)
     assert(spec.methods.update_progress.path=="/api/v1/progress")
     flags.explicit=true
@@ -479,14 +476,14 @@ local function queued(xp)
     book("A",10):close(12);restart();setup(xp)
 end
 local function prompt()
-    assert(dialog and dialog.title=="Конфликт прогресса" and #dialog.buttons==3)
-    assert(not temporary and #puts==0 and #alerts==0)
+    assert(dialog and dialog.title=="Конфликт прогресса" and #dialog.buttons==1 and #dialog.cards==2)
+    assert(radio and #puts==0 and #alerts==0)
     local labels={}
-    for _,v in ipairs(dialog.body) do if v.text then labels[#labels+1]=v.text end end
+    for _,v in ipairs(dialog.labels) do if v.text then labels[#labels+1]=v.text end end
     assert(table.concat(labels,"|"):find("Metalio",1,true))
 end
 local function choose(i)
-    local cb=dialog.buttons[i][1].callback
+    local cb=dialog:action(i)
     cb();cb();drain()
     assert(not dialog and not temporary)
 end
@@ -575,11 +572,11 @@ test("server changes during choice block upload and move",function()
     assert(row().conflict and a:getLastProgress()=="12" and #puts==0)
 end)
 test("turn closes prompt and invalidates callback",function()
-    queued(18);local a=book("A",12);drain();prompt();local cb=dialog.buttons[2][1].callback
+    queued(18);local a=book("A",12);drain();prompt();local cb=dialog:action(2)
     a:turn(13);cb();drain();assert(not dialog and #puts==0 and a:getLastProgress()=="13")
 end)
 test("sleep interrupts a prompt without dismissing it forever",function()
-    queued(18);local a=book("A",12);drain();prompt();local stale=dialog.buttons[2][1].callback
+    queued(18);local a=book("A",12);drain();prompt();local stale=dialog:action(2)
     wake(a);stale();drain();prompt();choose(3)
 end)
 test("both moved since last match without a queued row",function()
@@ -617,4 +614,404 @@ test("two devices with identical display names are distinct",function()
     flags.source="another";choose(2)
     assert(#puts==0 and a:getLastProgress()=="12" and row().conflict)
     assert(alerts[1]:find("изменилась"))
+end)
+
+-- Page mode can replace the exact first character of an EPUB heading with
+-- the preceding empty link. Page numbers alone cannot prove equivalence.
+local parent="/body/DocFragment[18]/body/div/div/div[1]"
+local marker=parent.."/a"
+local first=parent.."/h1/a/text().0"
+local title="/body/DocFragment[18]/body/div[1]/div[1]/div[1]/h1[1]/a[1]/text()[1].0"
+local inside=parent.."/h1/a/text().1"
+local paragraph="/body/DocFragment[18]/body/div/div/p[8]/text()."
+local order={["9"]=1,[marker]=2,[title]=3,[first]=3,[inside]=4,
+    [paragraph.."950"]=5,[paragraph.."955"]=6,[paragraph.."963"]=7,["12"]=8}
+local function positionBook(xp)
+    local function page(x) return order[x] and (tonumber(x) or 10) end
+    local d={file="A.epub",info={},getCurrentPage=function() return page(xp) end,
+        getPageCount=function() return 100 end,
+        isXPointerInDocument=function(_,x) return page(x)~=nil end,
+        getPageFromXPointer=function(_,x) return page(x) end,
+        getPageXPointer=function(_,n) return n==10 and marker or tostring(n) end,
+        getNormalizedXPointer=function(_,x) return x==title and first or x end,
+        getTextFromXPointer=function(_,x) return x==marker and "" or "title" end,
+        getNextVisibleChar=function(_,x) return x==marker and first or inside end,
+        getPosFromXPointer=function() return 1080 end,
+        compareXPointers=function(_,a,b) return order[a]<order[b] and 1 or order[a]==order[b] and 0 or -1 end}
+    local p={path="mock",device_id="reader",onReaderReady=function() end,
+        settings={username="user",userkey="secret",custom_server="https://sync.crosspointreader.com"},
+        ui={document=d,rolling={current_page=page(xp),xpointer=xp}},
+        getDocumentDigest=function() return "A" end,getLastProgress=function() return xp end,
+        getLastPercent=function() return page(xp)/100 end,getProgress=function() end,updateProgress=function() end,
+        syncToProgress=function(self,x) self:turn(x) end}
+    function p:turn(x)
+        xp=x
+        self.ui.rolling.current_page=page(x)
+        self.ui.rolling.xpointer=x
+        self:onPageUpdate(page(x))
+    end
+    register(p);p:onReaderReady()
+    return p,d
+end
+test("empty page anchor on open permits a fresh forward pull",function()
+    setup(12);local a=positionBook(title);a:turn(marker);drain()
+    assert(not dialog and a:getLastProgress()=="12" and gets==1 and #puts==0)
+end)
+test("heading normalization while a GET is running",function()
+    setup(12);local a=positionBook(title);tick();assert(gets==1)
+    a:turn(marker);drain()
+    assert(a:getLastProgress()=="12" and not dialog and #puts==0)
+end)
+test("wake after offline heading normalization",function()
+    setup(12);flags.fail=true;local a=positionBook(title);a:turn(marker);drain()
+    flags.fail=false;wake(a)
+    assert(a:getLastProgress()=="12" and not dialog and #puts==0)
+end)
+for _,pair in ipairs({{title,marker},{marker,title}}) do
+    test("persisted heading matches after restart from "..(pair[1]==marker and "anchor" or "text"),function()
+        setup(pair[1]);flags.stamp=40;positionBook(pair[1]);drain()
+        restart();setup(12);flags.stamp=41;local a=positionBook(pair[2]);drain()
+        assert(a:getLastProgress()=="12" and not dialog and #puts==0)
+    end)
+end
+test("previous exact base from 1.3 matches live heading",function()
+    G_reader_settings:saveSetting("go7_comparison_state",{["scope:A"]={base="go7:"..title}})
+    setup(12);local a=positionBook(title);a:turn(marker);drain()
+    assert(a:getLastProgress()=="12" and not dialog and #puts==0)
+end)
+test("previous unrelated base survives a heading alias",function()
+    setup(9);positionBook("9");drain()
+    restart();setup(12);flags.stamp=42;local a=positionBook(title);a:turn(marker);drain()
+    prompt();choose(3);assert(a:getLastProgress()==marker)
+end)
+test("server and local variants of one heading do not move or write",function()
+    setup(marker);local a=positionBook(title);drain()
+    assert(not dialog and a:getLastProgress()==title and #puts==0)
+end)
+test("changed paragraph offsets on the same line still conflict",function()
+    local a=positionBook(paragraph.."950");a:turn(paragraph.."955")
+    setup(paragraph.."963");wake(a);prompt();choose(3)
+    assert(a:getLastProgress()==paragraph.."955" and #puts==0)
+end)
+test("first character movement in heading still conflicts",function()
+    local a=positionBook(title);a:turn(inside);setup(12);wake(a);prompt();choose(3)
+    assert(a:getLastProgress()==inside)
+end)
+test("real turn on same page during GET cancels deferred pull",function()
+    setup(12);local a=positionBook(title);tick();a:turn(paragraph.."950");drain()
+    assert(not dialog and a:getLastProgress()==paragraph.."950" and #puts==0)
+end)
+test("fresh remote rewind after heading normalization prompts",function()
+    setup(9);local a=positionBook(title);a:turn(marker);drain();prompt();choose(3)
+    assert(a:getLastProgress()==marker)
+end)
+test("stale update does not advance over a heading",function()
+    setup(12);G_reader_settings:saveSetting("go7_progress_stamps",{A=40})
+    local a=positionBook(title);a:turn(marker);drain()
+    assert(not dialog and a:getLastProgress()==marker and #puts==0)
+end)
+test("no heading-only progress on close or sleep",function()
+    radio=true;flags.sync_begin=true;flags.sync_held=true
+    local a=positionBook(marker);a:turn(title);server.A=marker;wake(a)
+    a:onCloseDocument();drain()
+    assert(empty() and gets==0 and #puts==0)
+end)
+test("heading cannot authorize a manual write from a different base",function()
+    local a=positionBook(title);a:turn("12");server.A=marker
+    a:updateProgress(false,true);drain()
+    assert(gets==1 and #puts==0 and server.A==marker)
+end)
+test("unsent row stays protected against a different server address",function()
+    flags.demand=false;local a=positionBook(marker);a:turn("12");a:onCloseDocument();drain()
+    assert(row().base==marker and row().xp=="12")
+    flags.demand=true;restart();setup(title);positionBook("12");drain();prompt();choose(3)
+    assert(row().conflict and row().xp=="12" and #puts==0)
+end)
+for name,alter in pairs({
+    ["nonempty anchor"]=function(d) d.getTextFromXPointer=function() return "text" end end,
+    ["different line"]=function(d) d.getPosFromXPointer=function(_,x) return x==marker and 1000 or 1080 end end,
+    ["different page start"]=function(d) d.getPageXPointer=function() return paragraph.."950" end end,
+    ["missing DOM support"]=function(d) d.getNormalizedXPointer=nil end,
+    ["engine error"]=function(d) d.getNextVisibleChar=function() error("unavailable") end end,
+    ["intervening character"]=function(d) d.getNextVisibleChar=function() return inside end end,
+    ["scroll mode"]=function(_,a) a.view={view_mode="scroll"} end,
+    ["reader scroll mode"]=function(_,a) a.ui.view={view_mode="scroll"} end,
+    ["unknown document order"]=function(d) d.compareXPointers=function() return nil end end,
+    ["different heading"]=function(d) d.getNextVisibleChar=function() return parent.."/h2/text().0" end end,
+}) do
+    test("strict comparison for "..name,function()
+        local a,d=positionBook(title);alter(d,a);a:turn(marker);setup(12);wake(a)
+        prompt();choose(3);assert(a:getLastProgress()==marker and #puts==0)
+    end)
+end
+test("auto pull disabled ignores heading drift",function()
+    setup(12);flags.auto_pull=false;local a=positionBook(title);a:turn(marker);wake(a)
+    assert(not dialog and a:getLastProgress()==marker and gets==0 and #puts==0)
+end)
+test("prompt disabled protects a real same-page move",function()
+    local a=positionBook(paragraph.."950");a:turn(paragraph.."955")
+    setup(12);flags.show_conflicts=false;wake(a)
+    assert(not dialog and a:getLastProgress()==paragraph.."955" and #puts==0)
+end)
+test("manual choice rechecks exact address even at heading",function()
+    server.A="12";local a=positionBook(title);a:onGoSevenCompareProgress();drain()
+    assert(dialog);a:turn(marker);choose(2)
+    assert(#puts==0 and server.A=="12" and a:getLastProgress()==marker)
+end)
+test("a real paragraph change after a verified heading remains protected",function()
+    setup(title);local a=positionBook(title);drain()
+    a:turn(marker);a:turn(paragraph.."955");server.A="12";flags.stamp=45
+    wake(a);prompt();choose(3)
+    assert(a:getLastProgress()==paragraph.."955" and #puts==0)
+end)
+
+-- One temporary connection spans the dialog and all requests after a choice.
+for _,side in ipairs({1,2,3}) do
+    test("automatic conflict holds Wi-Fi until choice "..side,function()
+        queued(18);local a=book("A",12);drain();prompt()
+        assert(temporary and flags.borrows==1 and not flags.releases)
+        choose(side)
+        assert(flags.borrows==1 and flags.releases==1 and not radio)
+        assert(gets==({2,3,1})[side] and #puts==(side==2 and 1 or 0))
+        assert(a:getLastProgress()==(side==1 and "18" or "12"))
+    end)
+end
+test("expired conflict reconnects and rechecks before writing",function()
+    queued(18);book("A",12);drain();prompt()
+    temporary,radio=false,false;server.A="19";choose(2)
+    assert(flags.borrows==2 and flags.releases==1 and not radio)
+    assert(gets==2 and #puts==0 and row().conflict and server.A=="19")
+end)
+test("sleep releases a pending choice and never submits it",function()
+    queued(18);local a=book("A",12);drain();prompt()
+    local stale=dialog:action(2)
+    flags.sync_begin,flags.sync_held=true,true
+    awake=false;a:onSuspend();drain();stale()
+    assert(not dialog and not radio and flags.releases==1 and gets==1 and #puts==0)
+    assert(row().conflict)
+end)
+test("demand disabled during choice releases temporary Wi-Fi",function()
+    queued(18);book("A",12);drain();prompt()
+    flags.demand=false;choose(2)
+    assert(not radio and flags.releases==1 and gets==1 and #puts==0 and row().conflict)
+end)
+test("conflict on existing Wi-Fi never switches it off",function()
+    queued(18);radio=true;book("A",12);drain();prompt()
+    assert(not temporary);choose(1)
+    assert(radio and not flags.releases and gets==2 and #puts==0)
+end)
+test("outside dismissal releases immediately and ignores stale choice",function()
+    queued(18);book("A",12);drain();prompt()
+    local w=dialog;dialog=nil;w.tap_close_callback();w:action(2)();drain()
+    assert(not radio and flags.releases==1 and #puts==0 and row().conflict)
+end)
+test("stale dismiss callback cannot cancel an accepted choice",function()
+    queued(18);local a=book("A",12);drain();prompt()
+    local stale=dialog.tap_close_callback
+    dialog:action(1)();stale();drain()
+    assert(a:getLastProgress()=="18" and flags.borrows==1 and flags.releases==1 and not radio)
+end)
+
+-- Regression cases for interrupted comparisons, queue handoff and auto-pull.
+test("pending preflight and queue use one connection with independent GETs",function()
+    queued(10);book("A",12);drain()
+    assert(gets==3 and #puts==1 and empty() and not radio)
+    assert(flags.borrows==1 and flags.releases==1)
+end)
+test("queued preflight cannot authorize a later write",function()
+    queued(10);book("A",12);tick();tick()
+    assert(temporary and gets==1 and #puts==0)
+    server.A="19";drain()
+    assert(gets==2 and #puts==0 and row().conflict and not radio)
+end)
+test("disabling queue after handoff releases Wi-Fi without writing",function()
+    queued(10);book("A",12);tick();tick()
+    flags.close_push=false;drain()
+    assert(not radio and flags.releases==1 and gets==1 and #puts==0 and row())
+end)
+test("expiry after comparison GET forces another GET before PUT",function()
+    queued(18);book("A",12);drain();prompt()
+    dialog:action(2)();tick()
+    assert(gets==2 and #puts==0)
+    temporary,radio=false,false;server.A="19";drain()
+    assert(flags.borrows==2 and not radio and gets==3 and #puts==0 and row().conflict)
+    assert(alerts[1]:find("изменилась"))
+end)
+test("expiry before verification retries GET only",function()
+    queued(18);book("A",12);drain();prompt()
+    dialog:action(2)();tick();tick();tick()
+    assert(gets==2 and #puts==1)
+    temporary,radio=false,false;drain()
+    assert(flags.borrows==2 and not radio and gets==3 and #puts==1 and empty())
+end)
+test("a second expiry is bounded and retains pending progress",function()
+    queued(18);book("A",12);drain();prompt()
+    temporary,radio=false,false
+    dialog:action(2)();tick()
+    temporary,radio=false,false;drain()
+    assert(flags.borrows==2 and #puts==0 and row().conflict and not radio)
+end)
+test("an older reply cannot create a two-sided conflict",function()
+    setup(10);flags.stamp=40;local a=book("A",10);drain()
+    a:turn(12);flags.stamp=39;server.A="19";wake(a)
+    assert(not dialog and a:getLastProgress()=="12" and #puts==0)
+    flags.stamp=41;wake(a);prompt();choose(3)
+end)
+test("a stale queue read cannot authorize a write or mark a conflict",function()
+    setup(10);flags.stamp=40;local a=book("A",10);drain()
+    flags.stamp=39;a:close(12);drain()
+    assert(#puts==0 and row() and not row().conflict)
+    restart();setup(19);book("A",12);drain()
+    assert(#puts==0 and not dialog and row() and not row().conflict)
+end)
+test("confirmed server time does not leak to another account",function()
+    setup(10);flags.stamp=40;book("A",10);drain()
+    restart();setup(19);flags.stamp=33;local a=book("A",10,"other");drain()
+    assert(a:getLastProgress()=="19" and #puts==0 and not dialog)
+end)
+test("local-only check keeps the base when close sending is off",function()
+    flags.close_push=false;local a=book("A",10);a:turn(12)
+    setup(10);wake(a);assert(not dialog)
+    a:close();restart();setup(18);flags.stamp=32
+    a=book("A",12);drain();prompt();choose(3)
+    assert(a:getLastProgress()=="12" and #puts==0 and empty())
+end)
+test("offline close without queue still protects a local change after restart",function()
+    flags.close_push=false;local a=book("A",10);a:close(12);restart()
+    setup(18);a=book("A",12);drain();prompt();choose(3)
+    assert(a:getLastProgress()=="12" and #puts==0 and empty())
+end)
+local indexed="/body/DocFragment[18]/body/div[1]/div[1]/p[8]/text()[1].950"
+local exact=paragraph.."950"
+order[indexed]=order[exact]
+local function textBook(xp)
+    local a,d=positionBook(xp)
+    d.getNormalizedXPointer=function(_,x) return x==indexed and exact or x end
+    return a,d
+end
+test("identical text character with explicit indexes is not a rewind",function()
+    setup(indexed);local a=textBook(exact);drain()
+    assert(not dialog and a:getLastProgress()==exact and #puts==0)
+end)
+test("normalization while reading a reply does not cancel a safe forward pull",function()
+    setup(12);local a=textBook(indexed);tick();a:turn(exact);drain()
+    assert(not dialog and a:getLastProgress()=="12" and #puts==0)
+end)
+test("same character after restart still matches the saved base",function()
+    setup(indexed);textBook(indexed);drain()
+    restart();setup(12);flags.stamp=42;local a=textBook(exact);drain()
+    assert(not dialog and a:getLastProgress()=="12" and #puts==0)
+end)
+test("one different offset stays protected even if normalization collapses it",function()
+    local a,d=textBook(indexed);a:turn(paragraph.."955")
+    d.getNormalizedXPointer=function() return exact end
+    setup(12);wake(a);prompt();choose(3)
+    assert(a:getLastProgress()==paragraph.."955" and #puts==0)
+end)
+test("invalid or contradictory normalization stays strict",function()
+    local a,d=textBook(indexed);a:turn(exact)
+    d.compareXPointers=function() return -1 end
+    setup(12);wake(a);prompt();choose(3)
+    assert(a:getLastProgress()==exact and #puts==0)
+end)
+test("server still at the original character after a local turn",function()
+    local a=textBook(indexed);a:turn(paragraph.."955");setup(exact);wake(a)
+    assert(not dialog and a:getLastProgress()==paragraph.."955" and #puts==0)
+    server.A="12";flags.stamp=35;wake(a);prompt();choose(3)
+end)
+test("normalized original character after restart cannot cause a false conflict",function()
+    setup(indexed);flags.close_push=false;local a=textBook(indexed);drain()
+    a:turn(paragraph.."955");a:onCloseDocument();drain()
+    restart();setup(exact);flags.stamp=32;a=textBook(paragraph.."955");drain()
+    assert(not dialog and a:getLastProgress()==paragraph.."955" and #puts==0)
+    server.A="12";flags.stamp=33;wake(a);prompt();choose(3)
+end)
+test("normalized text does not authorize queue writes",function()
+    local a=textBook(indexed);a:turn(paragraph.."955");a:onCloseDocument()
+    restart();setup(exact);textBook(paragraph.."955");drain();prompt();choose(3)
+    assert(row().conflict and #puts==0)
+end)
+test("manual choice still requires the exact text address",function()
+    server.A="12";local a=textBook(indexed);a:onGoSevenCompareProgress();drain()
+    assert(dialog);a:turn(exact);choose(2)
+    assert(server.A=="12" and #puts==0)
+end)
+test("stale preflight blocks guarded push and sleep",function()
+    setup(10);flags.stamp=40;local a=book("A",10);drain()
+    a:turn(12);flags.stamp=39;a:updateProgress(false,true);drain()
+    assert(#puts==0 and a.go7_anchor.xp=="10")
+    radio=true;flags.sync_begin=true;flags.sync_held=true
+    awake=false;a:onSuspend();drain()
+    assert(#puts==0 and server.A=="10" and a.go7_anchor.xp=="10")
+end)
+test("queue ignores a readback older than its preflight",function()
+    flags.stamp=40;book("A",10):close(12)
+    tick();tick();tick();assert(#puts==1)
+    flags.stamp=39;drain()
+    assert(row() and not row().conflict and not radio)
+    flags.stamp=41;restart();book("A",12);drain()
+    assert(empty() and #puts==1)
+end)
+test("same-second edits on both devices still require a decision",function()
+    setup(10);local a=book("A",10);drain()
+    a:turn(11);server.A="12";wake(a);prompt();choose(3)
+    assert(a:getLastProgress()=="11" and #puts==0)
+end)
+test("a later switch back still uses the first account's time",function()
+    setup(10);flags.stamp=40;book("A",10);drain()
+    restart();setup(10);flags.stamp=32;book("A",10,"other");drain()
+    restart();setup(19);flags.stamp=39;local a=book("A",10);drain()
+    assert(not dialog and #puts==0 and a:getLastProgress()=="10")
+end)
+test("connection lost after GET cannot reuse the old permission to write",function()
+    queued(18);book("A",12);drain();prompt()
+    dialog:action(2)();tick()
+    flags.offline=true;tick();server.A="19";flags.offline=false;drain()
+    assert(gets==3 and #puts==0 and server.A=="19" and row().conflict)
+end)
+test("existing Wi-Fi is not reenabled if turned off during comparison",function()
+    queued(18);radio=true;book("A",12);drain();prompt()
+    radio=false;choose(2)
+    assert(not radio and flags.borrows==1 and #puts==0 and row().conflict)
+end)
+
+local function hasNewer(index)
+    for _,w in ipairs(dialog.cards[index][1][1]) do
+        if w.text and w.text:find("Новее",1,true) then return true end
+    end
+    return false
+end
+test("newer label follows the resolved address after PageUpdate",function()
+    local a=book("A",10)
+    local old,cb=ui.nextTick
+    ui.nextTick=function(_,fn) cb=fn end
+    a:onPageUpdate(11)
+    assert(cb and not a.go7_local_move.xp)
+    a:turn(11);cb();ui.nextTick=old
+    setup(15);flags.stamp=os.time()-180
+    a:onGoSevenCompareProgress();drain()
+    assert(not hasNewer(1) and hasNewer(2));choose(3)
+    a.go7_local_move.at=os.time()-360
+    a:onGoSevenCompareProgress();drain()
+    assert(hasNewer(1) and not hasNewer(2));choose(3)
+    a.go7_local_move.at=flags.stamp
+    a:onGoSevenCompareProgress();drain()
+    assert(not hasNewer(1) and not hasNewer(2));choose(3)
+end)
+test("queued time alone cannot label either location newer",function()
+    queued(18);book("A",12);drain();prompt()
+    assert(not hasNewer(1) and not hasNewer(2));choose(3)
+end)
+test("same page movement invalidates the displayed local time",function()
+    local a=positionBook("9");a:turn(paragraph.."950");a:turn(paragraph.."955")
+    setup(12);a:onGoSevenCompareProgress();drain()
+    assert(not hasNewer(1) and not hasNewer(2));choose(3)
+end)
+test("a delayed page update cannot relabel a server pull",function()
+    local old,cb=ui.nextTick
+    local a=book("A",10)
+    ui.nextTick=function(_,fn) cb=fn end
+    a:turn(11);ui.nextTick=old
+    setup(16);a:onGoSevenCompareProgress();drain();choose(1);cb()
+    assert(a:getLastProgress()=="16" and not a.go7_local_move and #puts==0)
 end)

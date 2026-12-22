@@ -56,7 +56,8 @@ function j:callObjectMethod(obj,method,sig,...)
         return {ok=true}
     end
     if op=="restore" and awake then scheduled=false end
-    if op=="ready" then return {ok=awake and ready} end
+    if op=="temporary" then return {ok=temporary} end
+    if op=="ready" then return {ok=awake and ready and radio} end
     if op=="sleeping" then return {ok=not awake and ready} end
     if op=="off" and not awake and ready then
         note("off")
@@ -556,7 +557,7 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
     events,mode,current,server,test,used="",m,10,initial,false,false
     active,scheduled,awake,owned,radio=false,false,true,false,m=="connected"
     tasks,temporary,actions={},false,{}
-    local dialog,stamp,writes,last=nil,100,0,""
+    local dialog,stamp,writes,last,reads=nil,100,0,"",0
     local source="go 7"
     if m=="other reader" then source="Metalio" end
     local oldGet,oldPut=client.get_progress,client.update_progress
@@ -569,17 +570,7 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
         if w==dialog then dialog=nil end
         if w.dismiss_callback then w.dismiss_callback() end
     end
-    local widget = {new=function(_,t) return t end}
-    for _, name in ipairs({"textwidget","verticalgroup","verticalspan","linewidget"}) do
-        package.loaded["ui/widget/"..name] = widget
-    end
-    package.loaded["ui/font"]={getFace=function(_,f) return f end}
-    package.loaded["ui/size"]={padding={large=10,default=5},line={thin=1}}
-    package.loaded["ui/widget/buttondialog"]={new=function(_,t)
-        function t:getAddedWidgetAvailableWidth() return 900 end
-        function t:addWidget(body) self.body=body end
-        return t
-    end}
+    assert(loadfile("tests/progress_menu.lua") or loadfile("progress_menu.lua"))()
     local explicit=false
     package.loaded.Spore={new_from_lua=function(spec)
         assert(spec.methods.update_progress.path=="/api/v1/progress")
@@ -588,9 +579,10 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
     end}
     function client:get_progress(u,k,id,cb)
         note("get")
+        reads=reads+1
         if m=="no response" then return cb(false,{}) end
         if not server then return cb(true,{}) end
-        cb(true,{document=id,progress=(m=="block changed" and dialog==nil and events:find("finish") and block.."/text().998" or wire(server)),percentage=server/100,
+        cb(true,{document=id,progress=(m=="block changed" and reads==2 and block.."/text().998" or wire(server)),percentage=server/100,
             timestamp=stamp,device_id=m=="other reader" and "reader" or "mock",
             device=m=="missing source" and "" or m=="long source" and string.rep("x",130)
                 or source})
@@ -630,14 +622,19 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
     p:onReaderReady()
     assert(p["on"..actions.go7_compare_progress](p))
     drain()
-    assert(writes==0 and current==10 and not temporary)
+    assert(writes==0 and current==10)
+    if action and initial~=10 and m~="connected" then
+        assert(temporary and radio,m.." should hold Wi-Fi until selection")
+    else
+        assert(not temporary)
+    end
     if action then
         assert(dialog and dialog.body,m.." dialog missing")
         local labels, advanced = {}, nil
-        for _,w in ipairs(dialog.body) do
+        for _,w in ipairs(dialog.labels) do
             if w.text then
                 labels[#labels+1]=w.text
-                assert(w.max_width==900 and not w.text:find("\n"))
+                assert(w.max_width<=900)
                 if w.bold and w.text:find("Страница") then advanced=w.text end
             end
         end
@@ -647,40 +644,46 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
             assert(text:find("Удалённый прогресс") < text:find("Локальный прогресс"))
             assert(text:find(os.date("%H:%M",100),1,true))
         end
+        assert(#dialog.buttons==1 and #dialog.buttons[1]==1)
         if initial==10 then
-            assert(#dialog.buttons==1 and not advanced and dialog.buttons[1][1].text=="Закрыть")
+            assert(#dialog.cards==0 and not advanced and dialog.buttons[1][1].text=="Закрыть")
         elseif not initial then
-            assert(#dialog.buttons==2 and not text:find("Удалённый прогресс"))
-            assert(dialog.buttons[1][1].text:find("Отправить локальный прогресс"))
+            assert(#dialog.cards==1 and not text:find("Удалённый прогресс"))
+            assert(text:find("На CrossPoint"))
         else
-            assert(dialog.title=="Прогресс найден!" and #dialog.buttons==3)
+            assert(dialog.title=="Сравнить прогресс" and #dialog.cards==2)
             if m=="block" or m=="block changed" then
-                assert(dialog.buttons[1][1].text:find("Открыть начало блока на стр. 12"))
+                assert(text:find("Открыть начало блока на стр. 12"))
                 assert(text:find("Точное смещение недоступно"))
             elseif m=="first" then
-                assert(dialog.buttons[1][1].text:find("Открыть страницу 1"))
+                assert(text:find("Открыть страницу 1"))
             else
-                assert(dialog.buttons[1][1].text:find("Применить удалённый прогресс"))
+                assert(text:find("На BOOX"))
             end
-            assert(dialog.buttons[2][1].text:find("Отправить локальный прогресс"))
-            assert(dialog.buttons[3][1].text=="Отмена")
+            assert(text:find("На CrossPoint"))
+            assert(dialog.buttons[1][1].text=="Отмена")
             assert(advanced:find("Страница "..math.floor(math.max(initial,10)).." из 100"))
             if m~="missing toc" and initial>10 then
                 assert(text:find("Second chapter")<text:find("First"))
             end
         end
-        if initial==10.2 then assert(text:find("разные места") and text:find("Удалённый прогресс  ·  дальше")) end
+        if initial==10.2 then assert(text:find("разные места") and advanced:find("дальше")) end
         if m=="remote changed" then server=15 end
         if m=="new stamp" then stamp=101 end
         if m=="changed source" then source="Other" end
         if m=="other reader" then assert(text:find("Metalio",1,true)) end
         if m=="long source" or m=="missing source" then assert(text:find("BOOX Go 7  ·",1,true)) end
         if m=="moved" then current=11 p.ui.rolling.current_page=11 end
-        local btn=dialog.buttons[action][1]
+        if m=="expired" or m=="expired cancel" then
+            assert(temporary)
+            temporary,radio=false,false
+            note("expire")
+        end
+        local tap=dialog:action(action)
         if m=="suspend" then awake=false p:onSuspend() awake=true p:onResume() end
         if m=="closed" then p:onCloseDocument() end
-        btn.callback()
-        btn.callback()
+        tap()
+        tap()
         drain()
     end
     assert(not dialog and not temporary and radio==(m=="connected"))
@@ -692,34 +695,37 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
     print("ok compare",m)
 end
 local seen="start get finish "
-local upload=seen.."start get put get finish "
+local checked="start get get finish "
+local upload="start get get put get finish "
 comparison("equal",10,1,seen,10,10)
 comparison("dismiss",12,3,seen,10,12)
-comparison("pull back",8,1,seen..seen,8,8)
-comparison("pull forward",14,1,seen..seen,14,14)
-comparison("same page",10.2,1,seen..seen,10.2,10.2)
-comparison("rollback",12,1,seen..seen,10,12)
+comparison("pull back",8,1,checked,8,8)
+comparison("pull forward",14,1,checked,14,14)
+comparison("same page",10.2,1,checked,10.2,10.2)
+comparison("rollback",12,1,checked,10,12)
 comparison("local ahead",8,2,upload,10,10)
 comparison("local behind",12,2,upload,10,10)
 comparison("empty",nil,1,upload,10,10)
 comparison("connected",12,2,"get get put get ",10,10)
-comparison("remote changed",12,2,seen..seen,10,15)
-comparison("new stamp",12,1,seen..seen,10,12)
+comparison("remote changed",12,2,checked,10,15)
+comparison("new stamp",12,1,checked,10,12)
 comparison("moved",12,2,seen,11,12)
 comparison("suspend",12,2,seen,10,12)
 comparison("closed",12,1,seen,10,12)
 comparison("no response",12,nil,seen,10,12)
 comparison("mismatch",12,nil,"",10,12)
 comparison("ignored",12,2,upload,10,12)
-comparison("no ack",12,2,seen.."start get put finish ",10,10)
+comparison("no ack",12,2,"start get get put finish ",10,10)
 comparison("missing toc",12,3,seen,10,12)
 comparison("page fallback",12,3,seen,10,12)
 comparison("missing source",12,3,seen,10,12)
 comparison("long source",12,3,seen,10,12)
-comparison("changed source",12,2,seen..seen,10,12)
-comparison("other reader",12,1,seen..seen,12,12)
-comparison("block",12,1,seen..seen,12,12)
-comparison("block changed",12,1,seen..seen,10,12)
-comparison("heading",12,1,seen..seen,12,12)
+comparison("changed source",12,2,checked,10,12)
+comparison("other reader",12,1,checked,12,12)
+comparison("block",12,1,checked,12,12)
+comparison("block changed",12,1,checked,10,12)
+comparison("heading",12,1,checked,12,12)
 comparison("bad address",12,nil,seen,10,12)
-comparison("first",1,1,seen..seen,1,1)
+comparison("first",1,1,checked,1,1)
+comparison("expired",12,2,"start get expire start get put get finish ",10,10)
+comparison("expired cancel",12,3,"start get expire ",10,12)
