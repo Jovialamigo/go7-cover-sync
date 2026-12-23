@@ -1,4 +1,4 @@
-# Build and test GO7 Cover Sync 1.3.1
+# Build and test GO7 Cover Sync 1.3.2
 
 [Installation](README.md) · [Установка](README.ru.md)
 
@@ -31,9 +31,17 @@ b879faca274504bd60dc7b29a1b94c81dc4a8f75c889508e5344a054865d27be
 
 The certificate constant in [WifiProvider.kt](src/WifiProvider.kt) identifies the supported **KOReader** signer. It serves a separate purpose from the companion's signing key.
 
+## Version 1.3.2
+
+Use the signed Android 1.3 companion and the updated Lua patch. In both comparison dialogs, verify that selecting a remote position less than 30 seconds after receipt logs `compare choice server shown` and uses only the initial GET. Check the same choice with Wi-Fi lost. At 30 seconds or later expect `compare choice server recheck` and a new GET. A changed response must block the late pull. A local upload must always recheck the remote record and verify the write. Use an isolated EPUB and simulated responses.
+
+Confirm the current address, then suspend without moving. Expect `skip confirmed unchanged`, no CPU hold and no HTTP request. Repeat with Wi-Fi initially on and off, then advance one character on the same page. Confirm wake still checks CrossPoint when enabled. With another book pending, complete a manual transfer and check that the queue uses the same temporary connection. Repeat after the temporary connection expires. Simulate duplicate resume events, damaged queue data and opt-out during a delayed response with `luajit tests/queue.lua`.
+
+The 1.3.2 release passed 381 local checks. The 360 Lua checks also passed under LuaJIT on BOOX Go 7. KOReader integration checks used a separate EPUB copy, a simulated CrossPoint endpoint and real Android Wi-Fi control. ADB triggered sleep and wake over USB. These checks cover the comparison UI, stale choices, queue recovery and shared Wi-Fi connections. They do not measure live server latency or battery consumption.
+
 ## Version 1.3.1
 
-The patch reports `v1.3.1` in the GO7 log. Use the existing Android 1.3 companion (version code 15). No Android changes are required.
+This version reports `v1.3.1` in the GO7 log. Use the existing Android 1.3 companion (version code 15). No Android changes are required.
 
 For a device regression test use an isolated EPUB with a page starting at an empty anchor immediately before a heading. Supply a simulated fresh remote address farther ahead. On open and wake, check that changing from the first heading character to that anchor allows a forward pull. Repeat with distinct offsets in one paragraph on one page. After both sides move the dialog should appear and no write should occur before a choice. Also verify that missing engine support, unrelated saved bases and pending conflicts retain strict checks.
 

@@ -54,15 +54,32 @@ package.loaded["ui/uimanager"].getElapsedTimeSinceBoot=function() return 1 end
 package.loaded["ui/widget/infomessage"]={new=function(_,t) return t end}
 package.loaded.userpatch={registerPatchPluginFunc=function(_,fn) register=fn end}
 package.loaded.docsettings={findSidecarFile=function(_,file) return file..".sdr" end}
-package.loaded.util={partialMD5=function(file) return otherFile or file:match("^(.*)%.epub$") end}
+package.loaded.util={partialMD5=function(file)
+    flags.hashes=(flags.hashes or 0)+1
+    return otherFile or file:match("^(.*)%.epub$")
+end}
 package.loaded["ffi/sha2"]={md5=function(s) return s:match("^user%z") and "scope" or s end}
 package.loaded.datastorage={getPatchesDir=function() return "mock" end,getSettingsDir=function() return "settings" end}
 package.loaded.device={model="go7"}
 package.loaded.socket={gettime=function() return 100 end}
+package.loaded["ui/time"]={
+    boottime_or_monotonic=function() return flags.tickUs or 100000000 end,
+    s=function(seconds) return seconds*1000000 end,
+}
 package.loaded.dispatcher={registerAction=function() end}
 local j={env={[0]={NewStringUTF=function(_,s) return s end,ExceptionCheck=function() return 0 end}}}
 function j:callObjectMethod(_,method,_,name,op)
     if method~="call" then return {} end
+    if op=="auto_pull" or op=="demand" or op=="close_push" then
+        flags.checks=(flags.checks or 0)+1
+    end
+    if op=="sync_begin" then flags.starts=(flags.starts or 0)+1 end
+    -- WifiProvider.enter closes a previous temporary connection.
+    if op=="enter" and temporary then
+        flags.interrupted=true
+        temporary,radio=false,false
+    end
+    if op=="off" and flags.off and radio and not awake then radio=false end
     if op=="borrow" then
         assert(not temporary,"duplicate borrow")
         flags.borrows=(flags.borrows or 0)+1
@@ -87,13 +104,17 @@ local pipe
 package.loaded["ffi/util"]={fsyncOpenedFile=function() return true end,
     runInSubProcess=function(f) f(1,2) return 1,3 end,
     writeToFD=function(_,s) pipe=s end,readAllFromFD=function() return pipe end,
-    isSubProcessDone=function() return true end}
+    isSubProcessDone=function()
+        if (flags.latency or 0)<=0 then return true end
+        flags.latency=flags.latency-1
+        return false
+    end}
 package.loaded.socketutil={}
 local client={}
 function client:get_progress(u,k,id,cb)
     gets=gets+1
     if flags.fail or not server[id] then return cb(false) end
-    cb(true,{document=id,progress=server[id],percentage=(tonumber(server[id]) or 1)/100,timestamp=flags.stamp or 31,device_id=flags.source or "reader",device=flags.label})
+    cb(true,{document=id,progress=server[id],percentage=flags.remotePct or (tonumber(server[id]) or 1)/100,timestamp=flags.stamp or 31,device_id=flags.source or "reader",device=flags.label})
 end
 function client:update_progress(u,k,id,meta,xp,pct,name,device,cb)
     if flags.explicit then
@@ -109,15 +130,16 @@ local function restart()
     dofile("2-go7-cover-sync.lua")
 end
 local function book(id,page,user)
+    local pages=flags.pages or 100
     local d={file=id..".epub",info={},getCurrentPage=function() return page end,
-        getPageCount=function() return 100 end,isXPointerInDocument=function(_,xp) return tonumber(xp)~=nil end,
+        getPageCount=function() return pages end,isXPointerInDocument=function(_,xp) return tonumber(xp)~=nil end,
         getPageFromXPointer=function(_,xp) return tonumber(xp) end,
         compareXPointers=function(_,a,b) return tonumber(a)<tonumber(b) and 1 or -1 end}
     local p={path="mock",device_id="reader",onReaderReady=function() end,
         settings={username=user or "user",userkey="secret",custom_server="https://sync.crosspointreader.com"},
         ui={document=d,rolling={current_page=page,xpointer=tostring(page)}},
         getDocumentDigest=function() return id end,getLastProgress=function() return tostring(page) end,
-        getLastPercent=function() return page/100 end,getProgress=function() end,updateProgress=function() end,
+        getLastPercent=function() return page/pages end,getProgress=function() end,updateProgress=function() end,
         syncToProgress=function(self,xp)
             assert(flags.navigate,"unexpected move")
             self:turn(tonumber(xp))
@@ -495,7 +517,7 @@ test("prompt pending vs remote ahead and use server",function()
     queued(16);local a=book("A",12);drain();prompt()
     assert(a:getLastProgress()=="12" and row().conflict)
     choose(1)
-    assert(a:getLastProgress()=="16" and empty() and #puts==0 and gets==2)
+    assert(a:getLastProgress()=="16" and empty() and #puts==0 and gets==1)
 end)
 test("prompt on wake and explicit local choice",function()
     flags.auto_pull=false;local a=book("A",10)
@@ -565,10 +587,10 @@ test("page movement while opening defers dialog",function()
     assert(not dialog and #puts==0 and a:getLastProgress()=="11")
     wake(a);prompt();choose(3)
 end)
-test("server changes during choice block upload and move",function()
+test("server changes block an immediate upload and a late pull",function()
     queued(17);local a=book("A",12);drain();prompt();server.A="18";choose(2)
     assert(row().conflict and #puts==0 and a:getLastProgress()=="12" and alerts[1]:find("изменилась"))
-    alerts={};wake(a);prompt();flags.stamp=99;choose(1)
+    alerts={};wake(a);prompt();flags.stamp=99;flags.tickUs=131000000;choose(1)
     assert(row().conflict and a:getLastProgress()=="12" and #puts==0)
 end)
 test("turn closes prompt and invalidates callback",function()
@@ -772,7 +794,7 @@ for _,side in ipairs({1,2,3}) do
         assert(temporary and flags.borrows==1 and not flags.releases)
         choose(side)
         assert(flags.borrows==1 and flags.releases==1 and not radio)
-        assert(gets==({2,3,1})[side] and #puts==(side==2 and 1 or 0))
+        assert(gets==({1,3,1})[side] and #puts==(side==2 and 1 or 0))
         assert(a:getLastProgress()==(side==1 and "18" or "12"))
     end)
 end
@@ -798,7 +820,7 @@ end)
 test("conflict on existing Wi-Fi never switches it off",function()
     queued(18);radio=true;book("A",12);drain();prompt()
     assert(not temporary);choose(1)
-    assert(radio and not flags.releases and gets==2 and #puts==0)
+    assert(radio and not flags.releases and gets==1 and #puts==0)
 end)
 test("outside dismissal releases immediately and ignores stale choice",function()
     queued(18);book("A",12);drain();prompt()
@@ -1014,4 +1036,242 @@ test("a delayed page update cannot relabel a server pull",function()
     a:turn(11);ui.nextTick=old
     setup(16);a:onGoSevenCompareProgress();drain();choose(1);cb()
     assert(a:getLastProgress()=="16" and not a.go7_local_move and #puts==0)
+end)
+
+test("fresh conflict applies the displayed address offline without reconnecting",function()
+    queued(18);local a=book("A",12);drain();prompt()
+    server.A="19";flags.tickUs=129999999;temporary,radio=false,false;flags.offline=true
+    local tap=dialog:action(1)
+    tap();tap()
+    assert(a:getLastProgress()=="18" and not dialog and row().conflict)
+    drain()
+    assert(gets==1 and #puts==0 and flags.borrows==1 and not radio and empty() and server.A=="19")
+end)
+test("time spent before rendering the dialog counts toward expiry",function()
+    queued(18);local a=book("A",12);tick();assert(gets==1 and not dialog)
+    flags.tickUs=130000000;drain();prompt()
+    server.A="19";choose(1)
+    assert(gets==2 and #puts==0 and row().conflict and a:getLastProgress()=="12")
+end)
+test("late remote choice reconnects and checks the server before navigation",function()
+    queued(18);local a=book("A",12);drain();prompt()
+    flags.tickUs=165000000;temporary,radio=false,false;choose(1)
+    assert(gets==2 and #puts==0 and flags.borrows==2 and not radio and empty() and a:getLastProgress()=="18")
+end)
+test("late remote choice cannot fall back to the menu after a failed request",function()
+    queued(18);local a=book("A",12);drain();prompt()
+    flags.tickUs=130000000;flags.fail=true;choose(1)
+    assert(gets==2 and #puts==0 and row().conflict and a:getLastProgress()=="12")
+end)
+for _,what in ipairs({"file","session","layout","target","page","disabled"}) do
+    test("fresh remote choice checks "..what,function()
+        queued(18);local a=book("A",12);drain();prompt()
+        local d=a.ui.document
+        if what=="file" then otherFile="changed"
+        elseif what=="session" then a.settings.username="other"
+        elseif what=="layout" then d.getPageCount=function() return 101 end
+        elseif what=="target" then d.isXPointerInDocument=function(_,xp) return xp~="18" end
+        elseif what=="page" then d.getPageFromXPointer=function(_,xp) return xp=="18" and 19 or tonumber(xp) end
+        else flags.demand=false end
+        choose(1)
+        assert(gets==1 and #puts==0 and row().conflict and a:getLastProgress()=="12" and not radio)
+    end)
+end
+test("sleep invalidates the displayed remote position",function()
+    queued(18);local a=book("A",12);drain();prompt()
+    local stale=dialog:action(1)
+    awake=false;a:onSuspend();drain();stale();drain()
+    assert(gets==1 and #puts==0 and row().conflict and a:getLastProgress()=="12" and not radio)
+end)
+test("a fresh menu never authorizes an unchecked local write",function()
+    queued(18);local a=book("A",12);drain();prompt()
+    flags.tickUs=100000001;server.A="19";choose(2)
+    assert(gets==2 and #puts==0 and server.A=="19" and row().conflict and a:getLastProgress()=="12")
+end)
+
+local function progressLines()
+    local lines={}
+    for _,w in ipairs(dialog.labels) do
+        if w.text:find("Страница ",1,true)==1 then lines[#lines+1]=w.text end
+    end
+    assert(#lines==2)
+    return lines[1],lines[2]
+end
+test("Readest percentage cannot reverse BOOX page order in an automatic conflict",function()
+    setup(421);flags.pages,flags.remotePct,flags.label=939,0.4546,"Readest"
+    local a=book("A",422);drain()
+    assert(dialog and dialog.title=="Конфликт прогресса")
+    local remote,here=progressLines()
+    assert(remote=="Страница 421 из 939  ·  44,83%",remote)
+    assert(here=="Страница 422 из 939  ·  44,94%  ·  дальше",here)
+    choose(3)
+    assert(a:getLastProgress()=="422" and #puts==0)
+end)
+test("manual comparison uses the BOOX layout but rechecks the original server percentage",function()
+    flags.pages,flags.remotePct,server.A=939,0.43,"422"
+    local a=book("A",421);a:onGoSevenCompareProgress();drain()
+    local remote,here=progressLines()
+    assert(remote=="Страница 422 из 939  ·  44,94%  ·  дальше",remote)
+    assert(here=="Страница 421 из 939  ·  44,83%",here)
+    flags.remotePct=0.431
+    choose(2)
+    assert(gets==2 and #puts==0 and alerts[1]:find("изменилась"))
+end)
+test("identical addresses from different readers display identical percentages",function()
+    flags.pages,flags.remotePct,server.A=939,0.4546,"421"
+    local a=book("A",421);a:onGoSevenCompareProgress();drain()
+    local remote,here=progressLines()
+    assert(remote==here and remote=="Страница 421 из 939  ·  44,83%")
+    choose(1)
+    assert(#puts==0)
+end)
+
+test("repeated resume preserves the conflict connection",function()
+    queued(16);local a=book("A",12);drain();prompt()
+    a:onResume();drain()
+    assert(not flags.interrupted and temporary and dialog)
+    choose(2)
+    assert(server.A=="12" and flags.borrows==1 and flags.releases==1 and #puts==1)
+end)
+test("repeated resume preserves an active queue",function()
+    book("A",10):close(12);restart();local b=book("B",30)
+    tick();assert(temporary and gets==1)
+    b:onResume();drain()
+    assert(not flags.interrupted and empty() and #puts==1 and not radio)
+end)
+test("manual push hands Wi-Fi to an unrelated queued book",function()
+    book("A",10):close(12);local b=book("B",30)
+    b:turn(31);b:updateProgress(false,true);drain()
+    assert(server.A=="12" and server.B=="31" and empty() and #puts==2 and gets==4)
+    assert(flags.borrows==1 and flags.releases==1 and not radio)
+end)
+test("fast remote choice hands Wi-Fi to an unrelated queued book",function()
+    book("A",10):close(12);flags.navigate=true;server.B="35"
+    local b=book("B",30);b:onGoSevenCompareProgress();drain()
+    choose(1)
+    assert(server.A=="12" and b:getLastProgress()=="35" and empty() and gets==3 and #puts==1)
+    assert(flags.borrows==1 and flags.releases==1 and not radio)
+end)
+test("queue checks the same open EPUB once per request",function()
+    book("A",10):close(12);restart();book("A",12);flags.hashes=0;drain()
+    assert(empty() and gets==2 and #puts==1 and flags.hashes==3)
+end)
+test("reopened at a different position does not power the radio for a stale row",function()
+    book("A",10):close(12);restart();book("A",13);drain()
+    assert(row().xp=="12" and gets==0 and #puts==0 and not flags.borrows)
+end)
+test("damaged queue blocks guarded push",function()
+    files[path]="broken";local a=book("A",10);a:turn(11)
+    a:updateProgress(false,true);drain()
+    assert(server.A=="10" and #puts==0 and files[path]=="broken")
+end)
+test("damaged queue blocks sleep push after preflight",function()
+    flags.sync_begin,flags.sync_held,radio=true,true,true
+    local a=book("A",10);a:turn(11);awake=false;a:onSuspend()
+    tick();tick();assert(gets==1 and #puts==0)
+    files[path]="broken";drain()
+    assert(server.A=="10" and #puts==0 and files[path]=="broken")
+end)
+test("confirmed unchanged sleep skips CPU and network but wake still checks",function()
+    setup(10);flags.sync_begin,flags.sync_held=true,true
+    local a=book("A",10);drain()
+    assert(gets==1 and not radio)
+    awake=false;a:onSuspend();drain()
+    assert(gets==1 and not flags.starts and not radio)
+    server.A,flags.stamp="14",42;awake=true;a:onResume();drain()
+    assert(gets==2 and a:getLastProgress()=="14" and not radio and #puts==0)
+end)
+test("confirmed unchanged sleep honors radio policy and later progress",function()
+    setup(10);flags.sync_begin,flags.sync_held,radio,flags.off=true,true,true,true
+    local a=book("A",10);drain()
+    awake=false;a:onSuspend();drain()
+    assert(gets==1 and not flags.starts and not radio)
+    flags.auto_pull=false;awake,radio=true,true;a:onResume();drain()
+    a:turn(11);awake=false;a:onSuspend();drain()
+    assert(gets==3 and flags.starts==1 and #puts==1 and server.A=="11" and not radio)
+end)
+test("comparison distinguishes equivalent text addresses from two offsets",function()
+    server.A=indexed;local a=textBook(exact)
+    a:onGoSevenCompareProgress();drain()
+    assert(dialog and #dialog.cards==2)
+    local found=false
+    for _,v in ipairs(dialog.labels) do
+        assert(v.text~="На этой странице выбраны разные места")
+        if v.text=="Один символ, разные адреса EPUB" then found=true end
+    end
+    assert(found);choose(3)
+    assert(gets==1 and #puts==0)
+end)
+
+test("slow automatic GET limits Android settings checks while waiting",function()
+    setup(14);local a=book("A",10);tick()
+    assert(gets==1 and temporary)
+    flags.latency,flags.checks=30,0
+    for _=1,30 do tick() end
+    assert(flags.checks<=6 and temporary and gets==1 and #puts==0)
+    flags.auto_pull=false;drain()
+    assert(not radio and a:getLastProgress()=="10" and not dialog)
+end)
+test("slow queue GET checks opt-out again when the reply arrives",function()
+    book("A",10):close(12);tick();assert(gets==1 and temporary)
+    flags.latency,flags.checks=30,0
+    for _=1,30 do tick() end
+    assert(flags.checks<=6 and temporary and #puts==0)
+    flags.close_push=false;drain()
+    assert(not radio and #puts==0 and row().xp=="12")
+end)
+test("changing a queued percentage with the same timestamp prevents stale upload",function()
+    book("A",10):close(12);tick();tick()
+    local q=package.loaded.json.decode(files[path])
+    q.entries["scope:A"].pct=0.13
+    files[path]=package.loaded.json.encode(q);drain()
+    assert(gets==1 and #puts==0 and row().pct==0.13)
+end)
+test("queue checks a different file even if the current EPUB is valid",function()
+    book("A",10):close(12);restart()
+    local q=package.loaded.json.decode(files[path])
+    q.entries["scope:A"].file="B.epub"
+    files[path]=package.loaded.json.encode(q)
+    book("A",12);drain()
+    assert(gets==0 and #puts==0 and row())
+end)
+test("same page character movement still uploads after confirmation",function()
+    setup(exact);flags.sync_begin,flags.sync_held,radio=true,true,true
+    local a=textBook(exact);drain()
+    a:turn(paragraph.."955");awake=false;a:onSuspend();drain()
+    assert(gets==3 and #puts==1 and server.A==paragraph.."955")
+end)
+test("restored pending row bypasses unchanged optimization",function()
+    setup(10);flags.sync_begin,flags.sync_held,radio=true,true,true
+    local a=book("A",10);drain()
+    files[path]=package.loaded.json.encode({version=1,entries={["scope:A"]={
+        id="A",file="A.epub",base="9",xp="10",page=10,pct=0.1,at=1}}})
+    awake=false;a:onSuspend();drain()
+    assert(gets==2 and #puts==0 and empty() and flags.starts==1)
+end)
+
+test("sleep rejects a conflict arriving between GET and PUT",function()
+    flags.sync_begin,flags.sync_held,radio=true,true,true
+    local a=book("A",10);a:turn(11);awake=false;a:onSuspend()
+    tick();tick();assert(gets==1 and #puts==0)
+    files[path]=package.loaded.json.encode({version=1,entries={["scope:A"]={
+        id="A",file="A.epub",base="10",xp="11",page=11,pct=0.11,at=1,conflict=true}}})
+    drain()
+    assert(row().conflict and #puts==0 and server.A=="10")
+end)
+test("a slow comparison cannot submit after opt-out",function()
+    server.A="14";local a=book("A",10)
+    a:onGoSevenCompareProgress();drain()
+    flags.latency=3;dialog:action(2)()
+    assert(gets==2 and #puts==0)
+    tick();flags.demand=false;drain()
+    assert(server.A=="14" and #puts==0 and not radio)
+end)
+test("expired comparison connection cannot strand another book",function()
+    book("A",10):close(12);flags.navigate=true;server.B="35"
+    local b=book("B",30);b:onGoSevenCompareProgress();drain()
+    temporary,radio=false,false
+    choose(1)
+    assert(server.A=="12" and b:getLastProgress()=="35" and empty() and gets==3 and #puts==1)
+    assert(flags.borrows==2 and flags.releases==1 and not radio)
 end)

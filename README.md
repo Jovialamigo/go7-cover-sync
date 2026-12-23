@@ -1,10 +1,22 @@
-# GO7 Cover Sync 1.3.1
+# GO7 Cover Sync 1.3.2
 
 [Инструкция на русском](README.ru.md) · [Build and test](BUILD.md)
 
-[APK 1.3](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3.1/GO7-CoverSync.apk) · [Lua 1.3.1](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3.1/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3.1/SHA256SUMS)
+[APK 1.3](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3.2/GO7-CoverSync.apk) · [Lua 1.3.2](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3.2/2-go7-cover-sync.lua) · [SHA256SUMS](https://github.com/Jovialamigo/go7-cover-sync/releases/download/v1.3.2/SHA256SUMS)
 
-**Upgrading from 1.3.** Keep the installed 1.3 APK and settings. Quit KOReader, back up the existing patch, replace `/sdcard/koreader/patches/2-go7-cover-sync.lua` and restart KOReader. When upgrading from earlier versions, also install the signed 1.3 APK.
+**Upgrading from 1.3 or 1.3.1.** Keep the installed 1.3 APK and settings. Quit KOReader, back up the existing patch, replace `/sdcard/koreader/patches/2-go7-cover-sync.lua` and restart KOReader. When upgrading from earlier versions, also install the signed 1.3 APK.
+
+## Faster remote selection
+
+In both Compare progress and the automatic conflict dialog, choosing the remote position less than 30 seconds after the CrossPoint response opens the displayed location without another request, even offline. If another device updated the server in the meantime, its record is preserved. Compare again to see it.
+
+From 30 seconds onward, GO7 checks the server again before moving. A changed response requires a new comparison. Choosing the local position always requires a fresh server check before uploading.
+
+## When GO7 connects
+
+If CrossPoint confirmed this exact position in the current session and the book has no pending upload, sleep skips the connection, request and CPU hold. Existing Wi-Fi follows the usual sleep policy. Automatic pulls still check the server on wake when enabled.
+
+After a manual sync, queued uploads for other books can reuse the connection. An unreadable queue pauses automatic pulls, sleep uploads and ordinary on-demand uploads. Back up the queue and inspect the positions in Compare progress.
 
 ## Position checks in 1.3.1
 
@@ -22,7 +34,7 @@ Opening an EPUB or waking with the book open can now show a comparison when both
 - Tapping **Локальный прогресс** replaces the server position and reads it back.
 - **Cancel** preserves both positions and any pending entry. The same conflict stays quiet until the data changes. Manual comparison remains available.
 
-GO7 keeps temporary Wi-Fi on while you choose. Cancel releases the connection immediately. After a selection it rechecks the book and both positions. If anything changed, compare again. GO7 can reconnect once if its temporary connection expires. A disconnect before upload requires a fresh comparison. A disconnect before verification only retries the read.
+GO7 keeps temporary Wi-Fi on while you choose. Cancel releases the connection immediately. Before moving, GO7 checks the EPUB, the local position and the destination address. GO7 can reconnect once if its temporary connection expires. A disconnect before upload requires a fresh comparison. A disconnect before verification only retries the read.
 
 When close uploads are disabled, GO7 still remembers the starting point of an offline reading session to detect changes on both devices after reopening. This creates no new queue entry. KOReader stores position and dismissal fingerprints per account and book in `go7_comparison_state`.
 
@@ -59,13 +71,13 @@ If a character offset is invalid, a verified heading can open at its start. Manu
 
 With an EPUB open, choose **Gesture manager → gesture → Reader → Сравнить прогресс**. Assign it directly or add it to a quick menu alongside push and pull. The patch leaves existing bindings intact.
 
-In either dialog, tap anywhere within a position to choose it. The server position comes first, followed by the local BOOX position. Each includes the chapter if available, the page in the BOOX layout and the completion percentage. The remote section shows the source device and local time of the server update. Bold and **дальше** mark the position further into the book. **Новее** indicates the later update when GO7 observed a page turn to the exact local address and the displayed times differ by at least one minute. Queue timestamps do not determine recency. The dialog flags distinct locations on the same page. An exact match offers only Close.
+In either dialog, tap anywhere within a position to choose it. The server position comes first, followed by the local BOOX position. Each shows the chapter if available and the page in the BOOX layout. Both percentages use the displayed page number divided by the total page count on BOOX. Two locations on the same page show the same percentage. Their order follows the exact text positions. The remote section shows the source device and local time of the server update. Bold and **дальше** mark the position further into the book. **Новее** indicates the later update when GO7 observed a page turn to the exact local address and the displayed times differ by at least one minute. Queue timestamps do not determine recency. The dialog flags distinct locations on the same page. An exact match offers only Close.
 
 - Tapping **Удалённый прогресс** (↓ На BOOX) opens the remote location on BOOX, even when earlier or from this BOOX.
 - Tapping **Локальный прогресс** (↑ На CrossPoint) replaces the server position with the local position, including a rewind. For an empty record this creates the first entry.
 - **Отмена** cancels without changing either location.
 
-The patch rechecks the EPUB and both positions after selection and reads back an explicit upload. A concurrent change can still occur between the final read and write. Avoid simultaneous pushes and compare again after any unconfirmed upload. The ordinary sleep path retains its existing conflict checks.
+The patch rechecks the EPUB and both positions before writing and reads back an explicit upload. A concurrent change can still occur between the final read and write. Avoid simultaneous pushes and compare again after any unconfirmed upload. The ordinary sleep path retains its existing conflict checks.
 
 A comparison, your choice and verification share one temporary connection. Equal positions release it immediately. Android’s 60-second cleanup timer runs from the initial request. If it expires while the dialog is open, choosing a side reconnects and rechecks progress. A pre-existing connection stays on. With Wi-Fi on demand disabled, connect first.
 

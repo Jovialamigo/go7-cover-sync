@@ -138,6 +138,11 @@ function client:update_progress(u,k,id,meta,xp,pct,name,device,cb)
     cb(true,mode=="bad" and 202 or 200,{document=mode=="bad id" and "other" or id,timestamp=2})
 end
 package.loaded.KOSyncClient={new=function() return setmetatable({client=raw},{__index=client}) end}
+local tickUs=100000000
+package.loaded["ui/time"]={
+    boottime_or_monotonic=function() return tickUs end,
+    s=function(seconds) return seconds*1000000 end,
+}
 dofile("2-go7-cover-sync.lua")
 io.open=function(path)
     if path=="mock/go7-cover.test" and test and not used or path=="mock/go7-cover.test.used" and used then return {close=function() end} end
@@ -557,6 +562,8 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
     events,mode,current,server,test,used="",m,10,initial,false,false
     active,scheduled,awake,owned,radio=false,false,true,false,m=="connected"
     tasks,temporary,actions={},false,{}
+    tickUs=100000000
+    local waitShown=false
     local dialog,stamp,writes,last,reads=nil,100,0,"",0
     local source="go 7"
     if m=="other reader" then source="Metalio" end
@@ -564,6 +571,7 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
     local prevShow,prevClose=ui.show,ui.close
     ui.scheduleIn=function(_,_,f) table.insert(tasks,f) end
     ui.show=function(_,w)
+        if w.text=="Проверяю выбранную позицию…" then waitShown=true end
         if w.buttons then dialog=w elseif w.timeout then last=w.text end
     end
     ui.close=function(_,w)
@@ -667,9 +675,18 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
                 assert(text:find("Second chapter")<text:find("First"))
             end
         end
-        if initial==10.2 then assert(text:find("разные места") and advanced:find("дальше")) end
+        if initial==10.2 then
+            assert(text:find("разные места") and advanced:find("дальше"))
+            local _,count=text:gsub("Страница 10 из 100  ·  10,00%%","")
+            assert(count==2,"two offsets on one page must share its display percentage")
+        end
         if m=="remote changed" then server=15 end
         if m=="new stamp" then stamp=101 end
+        if m=="new stamp" or m=="block changed" or m=="boundary" then tickUs=tickUs+30000000 end
+        if m=="just fresh" then tickUs=tickUs+29999999 end
+        if m=="clock reversed" then tickUs=tickUs-1 end
+        if m=="missing clock" then tickUs=nil end
+        if m=="shown snapshot" then server=15 end
         if m=="changed source" then source="Other" end
         if m=="other reader" then assert(text:find("Metalio",1,true)) end
         if m=="long source" or m=="missing source" then assert(text:find("BOOX Go 7  ·",1,true)) end
@@ -684,6 +701,11 @@ local function comparison(m, initial, action, result, wantPage, wantServer)
         if m=="closed" then p:onCloseDocument() end
         tap()
         tap()
+        if m=="just fresh" or m=="shown snapshot" then
+            assert(current==12 and not waitShown and reads==1 and not temporary)
+        elseif m=="boundary" or m=="local ahead" then
+            assert(waitShown and current==10)
+        end
         drain()
     end
     assert(not dialog and not temporary and radio==(m=="connected"))
@@ -699,10 +721,10 @@ local checked="start get get finish "
 local upload="start get get put get finish "
 comparison("equal",10,1,seen,10,10)
 comparison("dismiss",12,3,seen,10,12)
-comparison("pull back",8,1,checked,8,8)
-comparison("pull forward",14,1,checked,14,14)
-comparison("same page",10.2,1,checked,10.2,10.2)
-comparison("rollback",12,1,checked,10,12)
+comparison("pull back",8,1,seen,8,8)
+comparison("pull forward",14,1,seen,14,14)
+comparison("same page",10.2,1,seen,10.2,10.2)
+comparison("rollback",12,1,seen,10,12)
 comparison("local ahead",8,2,upload,10,10)
 comparison("local behind",12,2,upload,10,10)
 comparison("empty",nil,1,upload,10,10)
@@ -721,11 +743,16 @@ comparison("page fallback",12,3,seen,10,12)
 comparison("missing source",12,3,seen,10,12)
 comparison("long source",12,3,seen,10,12)
 comparison("changed source",12,2,checked,10,12)
-comparison("other reader",12,1,checked,12,12)
-comparison("block",12,1,checked,12,12)
+comparison("other reader",12,1,seen,12,12)
+comparison("block",12,1,seen,12,12)
 comparison("block changed",12,1,checked,10,12)
-comparison("heading",12,1,checked,12,12)
+comparison("heading",12,1,seen,12,12)
 comparison("bad address",12,nil,seen,10,12)
-comparison("first",1,1,checked,1,1)
+comparison("first",1,1,seen,1,1)
 comparison("expired",12,2,"start get expire start get put get finish ",10,10)
 comparison("expired cancel",12,3,"start get expire ",10,12)
+comparison("just fresh",12,1,seen,12,12)
+comparison("boundary",12,1,checked,12,12)
+comparison("shown snapshot",12,1,seen,12,15)
+comparison("clock reversed",12,1,checked,12,12)
+comparison("missing clock",12,1,checked,12,12)
